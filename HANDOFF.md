@@ -1,6 +1,6 @@
 # Badra Proxy Manager — Technical Handoff & Architecture Guide
 
-> **Version:** `1.0.7` (Chrome Manifest V3)  
+> **Version:** `1.0.8` (Chrome Manifest V3)  
 > **Repository:** `ravibadra9/badra-proxy-manager`  
 > **Purpose:** Multi-account Webshare proxy manager with sticky location pinning, automatic bandwidth/error failover, fail-closed global proxy guard, live latency + Mbps speed testing, translucent floating HUD, startup verification gate, and GitHub OTA release checks.
 

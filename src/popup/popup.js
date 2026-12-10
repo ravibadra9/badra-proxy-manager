@@ -253,6 +253,8 @@ function render(state) {
     otaStatus.textContent = "Not checked yet.";
   }
 
+  renderNavErrors(runtimeState.navErrors);
+
   renderCountryAndCitySelectors(state);
   renderAccounts(state);
   renderManualProxies(state);
@@ -404,6 +406,22 @@ document.getElementById("btn-check-ota").addEventListener("click", async (e) => 
   e.target.textContent = "Check GitHub Release Now";
   if (res.state) render(res.state);
 });
+
+function renderNavErrors(list) {
+  const box = document.getElementById("nav-errors");
+  box.textContent = "";
+  const items = Array.isArray(list) ? list.slice().reverse() : [];
+  if (items.length === 0) {
+    box.textContent = "None so far.";
+    return;
+  }
+  for (const e of items) {
+    const row = document.createElement("div");
+    const time = new Date(e.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    row.textContent = `${time} • ${e.host} • ${e.code}${e.retried ? ` → auto-retry #${e.retried}` : ""}`;
+    box.appendChild(row);
+  }
+}
 
 // One-click OTA updater
 async function renderUpdateDone() {

@@ -680,9 +680,85 @@ chrome.webRequest.onResponseStarted.addListener(
   { urls: ["<all_urls>"] }
 );
 
+// --- First-attempt failures: retry the page once through the same proxy ---
+// A brand-new tunnel through the proxy sometimes fails on the very first try
+// (proxy login handshake / cold connection) and works on reload. Instead of
+// leaving the user on Chrome's error page, reload it once automatically.
+// The retry uses the same PAC, so it can never leak the real IP.
+const RETRYABLE_NET_ERRORS = new Set([
+  "ERR_TUNNEL_CONNECTION_FAILED",
+  "ERR_PROXY_CONNECTION_FAILED",
+  "ERR_CONNECTION_CLOSED",
+  "ERR_CONNECTION_RESET",
+  "ERR_CONNECTION_ABORTED",
+  "ERR_EMPTY_RESPONSE",
+  "ERR_TIMED_OUT",
+  "ERR_CONNECTION_TIMED_OUT",
+  "ERR_NETWORK_CHANGED",
+  "ERR_SOCKET_NOT_CONNECTED",
+  "ERR_HTTP2_PROTOCOL_ERROR",
+  "ERR_SSL_PROTOCOL_ERROR"
+]);
+// Back-off between automatic retries; a page that still fails after these is
+// shown normally (so a site the proxy really blocks is not retried forever).
+const NAV_RETRY_DELAYS_MS = [600, 1500, 3000];
+const NAV_RETRY_WINDOW_MS = 60 * 1000;
+const navRetryTracker = new Map();
+
+async function recordNavError(url, code, retried) {
+  let host = "";
+  try {
+    host = new URL(url).hostname;
+  } catch {
+    host = String(url).slice(0, 80);
+  }
+  const { runtimeState } = await getState();
+  const list = Array.isArray(runtimeState.navErrors) ? runtimeState.navErrors : [];
+  await saveRuntimeState({
+    navErrors: [...list, { host, code, retried, at: Date.now() }].slice(-8)
+  });
+}
+
+async function handleMainFrameError(details) {
+  const code = String(details.error || "").replace(/^net::/, "");
+  if (!code || code === "ERR_ABORTED" || code === "ERR_BLOCKED_BY_CLIENT") return;
+
+  const { settings, runtimeState } = await getState();
+  const eligible =
+    RETRYABLE_NET_ERRORS.has(code) &&
+    details.method !== "POST" &&
+    settings.enabled &&
+    runtimeState.signal === "green" &&
+    !isFailClosedActive &&
+    isUrlProtectedBySettings(details.url, settings);
+
+  const now = Date.now();
+  for (const [k, v] of navRetryTracker.entries()) {
+    if (now - v.ts > NAV_RETRY_WINDOW_MS) navRetryTracker.delete(k);
+  }
+  const key = `${details.tabId}|${details.url}`;
+  const prev = navRetryTracker.get(key);
+  const attempt = prev ? prev.count : 0;
+  const willRetry = eligible && attempt < NAV_RETRY_DELAYS_MS.length;
+  await recordNavError(details.url, code, willRetry ? attempt + 1 : 0);
+  if (!willRetry) return;
+
+  navRetryTracker.set(key, { count: attempt + 1, ts: now });
+  await delay(NAV_RETRY_DELAYS_MS[attempt]);
+  const tab = await chrome.tabs.get(details.tabId).catch(() => null);
+  if (!tab) return;
+  const current = tab.pendingUrl || tab.url || "";
+  // Don't fight the user: skip if they already went somewhere else.
+  if (current && current !== details.url && !current.startsWith("chrome-error://")) return;
+  await chrome.tabs.update(details.tabId, { url: details.url });
+}
+
 chrome.webRequest.onErrorOccurred.addListener(
   (details) => {
     passiveTimingStarts.delete(details.requestId);
+    if (details.type === "main_frame" && details.tabId >= 0) {
+      handleMainFrameError(details).catch(() => {});
+    }
   },
   { urls: ["<all_urls>"] }
 );
