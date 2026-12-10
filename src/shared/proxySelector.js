@@ -189,7 +189,7 @@ function FindProxyForURL(url, host) {
   }
   ${
     verifyDirective
-      ? `if (host === "api.ipify.org" || host === "ipv4.icanhazip.com") { return "${verifyDirective}"; }`
+      ? `if (host === "api.ipify.org" || host === "ipv4.icanhazip.com" || host === "speed.cloudflare.com") { return "${verifyDirective}"; }`
       : ""
   }
   return "${activeDirective}";

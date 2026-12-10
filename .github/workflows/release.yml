@@ -20,7 +20,7 @@ jobs:
           VERSION="${GITHUB_REF_NAME#v}"
           mkdir -p dist
           zip -r "dist/badra-proxy-manager-v${VERSION}.zip" \
-            manifest.json icons src README.md \
+            manifest.json icons src README.md HANDOFF.md \
             -x "*.DS_Store"
 
       - name: Create GitHub Release

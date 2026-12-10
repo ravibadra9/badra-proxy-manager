@@ -99,6 +99,22 @@ async function updateBadge(signal, settings) {
   }
 }
 
+async function markAccountExhaustedInStorage(accountId, reasonText) {
+  if (!accountId || accountId === "manual") return;
+  const { accounts } = await getState();
+  const next = accounts.map((acc) =>
+    acc.id === accountId
+      ? {
+          ...acc,
+          status: "exhausted",
+          throttled: true,
+          lastError: reasonText || "Bandwidth limit reached (402)"
+        }
+      : acc
+  );
+  await saveAccounts(next);
+}
+
 async function fetchIpWithTimeout(url, parser) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
@@ -108,6 +124,18 @@ async function fetchIpWithTimeout(url, parser) {
       signal: controller.signal,
       cache: "no-store"
     });
+    const wsReason = (
+      res.headers.get("x-webshare-reason") ||
+      res.headers.get("x-webshare-error-reason") ||
+      ""
+    ).toLowerCase();
+    if (res.status === 402 || wsReason.includes("bandwidth")) {
+      const err = new Error(
+        `Webshare 402: Bandwidth limit reached${wsReason ? ` (${wsReason})` : ""}`
+      );
+      err.isAccountBandwidthExhausted = true;
+      throw err;
+    }
     if (!res.ok) {
       throw new Error(`Tunnel HTTP ${res.status}`);
     }
@@ -134,11 +162,24 @@ async function testProxyTunnel(proxy, settings, { keepOpen = false } = {}) {
       `https://api.ipify.org?format=json&t=${Date.now()}`,
       async (r) => (await r.json())?.ip
     );
-  } catch {
-    return await fetchIpWithTimeout(
-      `https://ipv4.icanhazip.com/?t=${Date.now()}`,
-      async (r) => (await r.text()).trim()
-    );
+  } catch (httpsErr) {
+    // Plain HTTP probe exposes proxy 402 / X-Webshare-Reason headers that HTTPS CONNECT hides
+    try {
+      return await fetchIpWithTimeout(
+        `http://api.ipify.org/?format=json&t=${Date.now()}`,
+        async (r) => (await r.json())?.ip
+      );
+    } catch (httpErr) {
+      if (httpErr.isAccountBandwidthExhausted) {
+        throw httpErr;
+      }
+      return await fetchIpWithTimeout(
+        `https://ipv4.icanhazip.com/?t=${Date.now()}`,
+        async (r) => (await r.text()).trim()
+      ).catch(() => {
+        throw httpsErr;
+      });
+    }
   }
 }
 
@@ -211,14 +252,16 @@ async function ensureBestProxyAndVerify({
 
     const maxAttempts = 6;
     let triedAny = false;
+    let lastErrorMessage = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      const latest = await getState();
       let failedSet = getActiveFailedSet();
       let { proxy, reason } = selectBestProxy({
-        accounts,
-        manualProxies,
-        settings,
-        activeAccountId: runtimeState.activeAccountId,
+        accounts: latest.accounts,
+        manualProxies: latest.manualProxies,
+        settings: latest.settings,
+        activeAccountId: latest.runtimeState.activeAccountId,
         failedProxyKeys: failedSet
       });
 
@@ -227,27 +270,28 @@ async function ensureBestProxyAndVerify({
         clearFailedProxies();
         failedSet = new Set();
         ({ proxy, reason } = selectBestProxy({
-          accounts,
-          manualProxies,
-          settings,
-          activeAccountId: runtimeState.activeAccountId,
+          accounts: latest.accounts,
+          manualProxies: latest.manualProxies,
+          settings: latest.settings,
+          activeAccountId: latest.runtimeState.activeAccountId,
           failedProxyKeys: failedSet
         }));
       }
 
       if (!proxy) {
         cachedActiveProxy = null;
-        await applyPacConfig(null, settings, { allowTargetTraffic: false });
+        await applyPacConfig(null, latest.settings, { allowTargetTraffic: false });
+        const msg = lastErrorMessage || `No healthy ${latest.settings.preferredCountry || ""} proxy available or all bandwidth exhausted`;
         const nextRt = await saveRuntimeState({
           signal: "red",
-          signalMessage: `No healthy ${settings.preferredCountry || ""} proxy available or all bandwidth exhausted`,
+          signalMessage: msg,
           activeProxy: null,
           verifiedIp: null,
           isVerifying: false,
           lastSwitchReason: reason
         });
-        await updateBadge("red", settings);
-        await guardOpenProtectedTabs(settings, nextRt);
+        await updateBadge("red", latest.settings);
+        await guardOpenProtectedTabs(latest.settings, nextRt);
         return getState();
       }
 
@@ -272,8 +316,8 @@ async function ensureBestProxyAndVerify({
 
       if (
         !verifyTunnel &&
-        runtimeState.signal === "green" &&
-        runtimeState.activeProxy?.key === proxy.key
+        latest.runtimeState.signal === "green" &&
+        latest.runtimeState.activeProxy?.key === proxy.key
       ) {
         await applyPacConfig(proxy, nextSettings, { allowTargetTraffic: true });
         await saveRuntimeState({
@@ -305,8 +349,14 @@ async function ensureBestProxyAndVerify({
         await updateBadge("green", nextSettings);
         return getState();
       } catch (err) {
-        markProxyFailed(proxy.key);
-        reasonHint = `Failover after error: ${err.message}`;
+        lastErrorMessage = err.message;
+        if (err.isAccountBandwidthExhausted) {
+          await markAccountExhaustedInStorage(proxy.accountId, err.message);
+          reasonHint = err.message;
+        } else {
+          markProxyFailed(proxy.key);
+          reasonHint = `Failover after error: ${err.message}`;
+        }
       }
     }
 
@@ -314,7 +364,7 @@ async function ensureBestProxyAndVerify({
     await applyPacConfig(null, settings, { allowTargetTraffic: false });
     const failRt = await saveRuntimeState({
       signal: "red",
-      signalMessage: "Proxy check failed — protected websites blocked",
+      signalMessage: lastErrorMessage || "Proxy check failed — protected websites blocked",
       activeProxy: null,
       verifiedIp: null,
       isVerifying: false
@@ -581,13 +631,23 @@ chrome.webRequest.onAuthRequired.addListener(
 chrome.webRequest.onHeadersReceived.addListener(
   (details) => {
     if (!details.responseHeaders) return;
-    const errHeader = details.responseHeaders.find(
-      (h) => h.name && h.name.toLowerCase() === "x-webshare-error-reason"
-    );
-    if (errHeader && errHeader.value) {
-      const reason = errHeader.value.toLowerCase();
-      if (reason.includes("bandwidth") || reason.includes("invalid") || details.statusCode === 407) {
-        if (cachedActiveProxy && !verifyInFlight) {
+    const errHeader = details.responseHeaders.find((h) => {
+      const n = h.name ? h.name.toLowerCase() : "";
+      return n === "x-webshare-reason" || n === "x-webshare-error-reason";
+    });
+    const reason = errHeader && errHeader.value ? errHeader.value.toLowerCase() : "";
+    if (
+      details.statusCode === 402 ||
+      reason.includes("bandwidth") ||
+      reason.includes("invalid")
+    ) {
+      if (cachedActiveProxy && !verifyInFlight) {
+        if (details.statusCode === 402 || reason.includes("bandwidth")) {
+          markAccountExhaustedInStorage(
+            cachedActiveProxy.accountId,
+            "Webshare 402: Bandwidth limit reached"
+          ).then(() => ensureBestProxyAndVerify({ verifyTunnel: true }));
+        } else {
           markProxyFailed(cachedActiveProxy.key);
           syncAllAccounts({ verifyAfter: true });
         }
