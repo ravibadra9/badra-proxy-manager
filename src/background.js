@@ -22,12 +22,20 @@ import { checkGithubOtaRelease } from "./shared/ota.js";
 
 const ALARM_POLL = "badra-poll-webshare";
 const ALARM_OTA = "badra-check-ota";
-const FAILED_TTL_MS = 5 * 60 * 1000;
+const FAILED_TTL_MS = 2 * 60 * 1000;
 
 let cachedActiveProxy = null;
+let isFailClosedActive = false;
+let verifyInFlight = null;
+let syncInFlight = null;
+let lastProxyErrorCheckAt = 0;
+
 const failedProxyTimestamps = new Map();
 const authAttemptTracker = new Map();
-let syncInFlight = null;
+
+function delay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 function getActiveFailedSet() {
   const now = Date.now();
@@ -45,11 +53,16 @@ function markProxyFailed(proxyKey) {
   }
 }
 
+function clearFailedProxies() {
+  failedProxyTimestamps.clear();
+}
+
 async function applyPacConfig(
   proxy,
   settings,
   { includeVerificationHosts = false, allowTargetTraffic = false } = {}
 ) {
+  isFailClosedActive = Boolean(settings.enabled && !allowTargetTraffic);
   const pacScript = buildPacScript({
     proxy,
     settings,
@@ -84,29 +97,45 @@ async function updateBadge(signal, settings) {
   }
 }
 
-async function testProxyTunnel(proxy, settings) {
-  // Keep target domains blocked (fail-closed) while verifying proxy tunnel on api.ipify.org
-  await applyPacConfig(proxy, settings, {
-    includeVerificationHosts: true,
-    allowTargetTraffic: false
-  });
+async function fetchIpWithTimeout(url, parser) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 10000);
+  const timer = setTimeout(() => controller.abort(), 8000);
   try {
-    const res = await fetch("https://api.ipify.org?format=json", {
+    const res = await fetch(url, {
       signal: controller.signal,
       cache: "no-store"
     });
     if (!res.ok) {
       throw new Error(`Tunnel HTTP ${res.status}`);
     }
-    const data = await res.json();
-    if (!data || !data.ip) {
+    const ip = await parser(res);
+    if (!ip) {
       throw new Error("Empty IP response");
     }
-    return data.ip;
+    return ip;
   } finally {
     clearTimeout(timer);
+  }
+}
+
+async function testProxyTunnel(proxy, settings, { keepOpen = false } = {}) {
+  await applyPacConfig(proxy, settings, {
+    includeVerificationHosts: true,
+    allowTargetTraffic: keepOpen
+  });
+  // Allow Chromium network service time to apply updated PAC before testing
+  await delay(150);
+
+  try {
+    return await fetchIpWithTimeout(
+      `https://api.ipify.org?format=json&t=${Date.now()}`,
+      async (r) => (await r.json())?.ip
+    );
+  } catch {
+    return await fetchIpWithTimeout(
+      `https://ipv4.icanhazip.com/?t=${Date.now()}`,
+      async (r) => (await r.text()).trim()
+    );
   }
 }
 
@@ -131,140 +160,179 @@ async function guardOpenProtectedTabs(settings, runtimeState) {
 }
 
 /**
- * Select best proxy, verify working tunnel (Green Signal), and only then allow target websites.
+ * Single-flight proxy selection & Green Signal verification.
  */
-async function ensureBestProxyAndVerify({ verifyTunnel = true, reasonHint = null } = {}) {
-  const state = await getState();
-  const { accounts, manualProxies, settings, runtimeState } = state;
+async function ensureBestProxyAndVerify({
+  verifyTunnel = true,
+  reasonHint = null,
+  clearFailed = false
+} = {}) {
+  if (verifyInFlight) return verifyInFlight;
 
-  if (!settings.enabled) {
-    cachedActiveProxy = null;
-    await applyPacConfig(null, settings, { allowTargetTraffic: false });
-    await saveRuntimeState({
-      signal: "off",
-      signalMessage: "Extension OFF (Direct Internet)",
-      activeProxy: null,
-      verifiedIp: null,
-      isVerifying: false
-    });
-    await updateBadge("off", settings);
-    return getState();
-  }
+  verifyInFlight = (async () => {
+    if (clearFailed) {
+      clearFailedProxies();
+    }
 
-  if (accounts.length === 0 && manualProxies.length === 0) {
-    cachedActiveProxy = null;
-    await applyPacConfig(null, settings, { allowTargetTraffic: false });
-    const nextRt = await saveRuntimeState({
-      signal: "yellow",
-      signalMessage: "Add Webshare API key(s) — protected sites blocked",
-      activeProxy: null,
-      verifiedIp: null,
-      isVerifying: false
-    });
-    await updateBadge("yellow", settings);
-    await guardOpenProtectedTabs(settings, nextRt);
-    return getState();
-  }
+    const state = await getState();
+    const { accounts, manualProxies, settings, runtimeState } = state;
 
-  const maxAttempts = 5;
-  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
-    const failedSet = getActiveFailedSet();
-    const { proxy, reason } = selectBestProxy({
-      accounts,
-      manualProxies,
-      settings,
-      activeAccountId: runtimeState.activeAccountId,
-      failedProxyKeys: failedSet
-    });
+    if (!settings.enabled) {
+      cachedActiveProxy = null;
+      await applyPacConfig(null, settings, { allowTargetTraffic: false });
+      await saveRuntimeState({
+        signal: "off",
+        signalMessage: "Extension OFF (Direct Internet)",
+        activeProxy: null,
+        verifiedIp: null,
+        isVerifying: false
+      });
+      await updateBadge("off", settings);
+      return getState();
+    }
 
-    if (!proxy) {
+    if (accounts.length === 0 && manualProxies.length === 0) {
       cachedActiveProxy = null;
       await applyPacConfig(null, settings, { allowTargetTraffic: false });
       const nextRt = await saveRuntimeState({
-        signal: "red",
-        signalMessage: `No healthy ${settings.preferredCountry || ""} proxy available or all bandwidth exhausted`,
+        signal: "yellow",
+        signalMessage: "Add Webshare API key(s) — sites blocked until proxy active",
         activeProxy: null,
         verifiedIp: null,
-        isVerifying: false,
-        lastSwitchReason: reason
+        isVerifying: false
       });
-      await updateBadge("red", settings);
+      await updateBadge("yellow", settings);
       await guardOpenProtectedTabs(settings, nextRt);
       return getState();
     }
 
-    cachedActiveProxy = proxy;
+    const maxAttempts = 6;
+    let triedAny = false;
 
-    const nextSettings = await saveSettings({
-      pinnedProxyKey: proxy.key,
-      preferredCity: settings.preferredCity || proxy.cityName
-    });
-
-    const connectingRt = await saveRuntimeState({
-      signal: "connecting",
-      signalMessage: `Checking ${proxy.countryCode} (${proxy.cityName})...`,
-      activeAccountId: proxy.accountId,
-      activeProxy: proxy,
-      isVerifying: true,
-      lastSwitchReason: reasonHint || reason
-    });
-    await updateBadge("connecting", nextSettings);
-    await guardOpenProtectedTabs(nextSettings, connectingRt);
-
-    if (!verifyTunnel && runtimeState.signal === "green" && runtimeState.activeProxy?.key === proxy.key) {
-      await applyPacConfig(proxy, nextSettings, { allowTargetTraffic: true });
-      await saveRuntimeState({
-        signal: "green",
-        signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName})`,
-        isVerifying: false,
-        lastCheckAt: Date.now()
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      let failedSet = getActiveFailedSet();
+      let { proxy, reason } = selectBestProxy({
+        accounts,
+        manualProxies,
+        settings,
+        activeAccountId: runtimeState.activeAccountId,
+        failedProxyKeys: failedSet
       });
-      await updateBadge("green", nextSettings);
-      return getState();
+
+      // If all proxies were previously marked failed in cooldown, reset cooldown once and retry
+      if (!proxy && !triedAny && failedSet.size > 0) {
+        clearFailedProxies();
+        failedSet = new Set();
+        ({ proxy, reason } = selectBestProxy({
+          accounts,
+          manualProxies,
+          settings,
+          activeAccountId: runtimeState.activeAccountId,
+          failedProxyKeys: failedSet
+        }));
+      }
+
+      if (!proxy) {
+        cachedActiveProxy = null;
+        await applyPacConfig(null, settings, { allowTargetTraffic: false });
+        const nextRt = await saveRuntimeState({
+          signal: "red",
+          signalMessage: `No healthy ${settings.preferredCountry || ""} proxy available or all bandwidth exhausted`,
+          activeProxy: null,
+          verifiedIp: null,
+          isVerifying: false,
+          lastSwitchReason: reason
+        });
+        await updateBadge("red", settings);
+        await guardOpenProtectedTabs(settings, nextRt);
+        return getState();
+      }
+
+      triedAny = true;
+      cachedActiveProxy = proxy;
+
+      const nextSettings = await saveSettings({
+        pinnedProxyKey: proxy.key,
+        preferredCity: proxy.cityName
+      });
+
+      const connectingRt = await saveRuntimeState({
+        signal: "connecting",
+        signalMessage: `Checking ${proxy.countryCode} (${proxy.cityName})...`,
+        activeAccountId: proxy.accountId,
+        activeProxy: proxy,
+        isVerifying: true,
+        lastSwitchReason: reasonHint || reason
+      });
+      await updateBadge("connecting", nextSettings);
+      await guardOpenProtectedTabs(nextSettings, connectingRt);
+
+      if (
+        !verifyTunnel &&
+        runtimeState.signal === "green" &&
+        runtimeState.activeProxy?.key === proxy.key
+      ) {
+        await applyPacConfig(proxy, nextSettings, { allowTargetTraffic: true });
+        await saveRuntimeState({
+          signal: "green",
+          signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName})`,
+          isVerifying: false,
+          lastCheckAt: Date.now()
+        });
+        await updateBadge("green", nextSettings);
+        return getState();
+      }
+
+      try {
+        const verifiedIp = await testProxyTunnel(proxy, nextSettings);
+        await applyPacConfig(proxy, nextSettings, {
+          includeVerificationHosts: false,
+          allowTargetTraffic: true
+        });
+        await delay(100);
+        await saveRuntimeState({
+          signal: "green",
+          signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName})`,
+          verifiedIp,
+          isVerifying: false,
+          lastCheckAt: Date.now()
+        });
+        await updateBadge("green", nextSettings);
+        return getState();
+      } catch (err) {
+        markProxyFailed(proxy.key);
+        reasonHint = `Failover after error: ${err.message}`;
+      }
     }
 
-    try {
-      const verifiedIp = await testProxyTunnel(proxy, nextSettings);
-      await applyPacConfig(proxy, nextSettings, {
-        includeVerificationHosts: false,
-        allowTargetTraffic: true
-      });
-      await saveRuntimeState({
-        signal: "green",
-        signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName})`,
-        verifiedIp,
-        isVerifying: false,
-        lastCheckAt: Date.now()
-      });
-      await updateBadge("green", nextSettings);
-      return getState();
-    } catch (err) {
-      markProxyFailed(proxy.key);
-      reasonHint = `Failover after error: ${err.message}`;
-    }
+    cachedActiveProxy = null;
+    await applyPacConfig(null, settings, { allowTargetTraffic: false });
+    const failRt = await saveRuntimeState({
+      signal: "red",
+      signalMessage: "Proxy check failed — protected websites blocked",
+      activeProxy: null,
+      verifiedIp: null,
+      isVerifying: false
+    });
+    await updateBadge("red", settings);
+    await guardOpenProtectedTabs(settings, failRt);
+    return getState();
+  })();
+
+  try {
+    return await verifyInFlight;
+  } finally {
+    verifyInFlight = null;
   }
-
-  cachedActiveProxy = null;
-  await applyPacConfig(null, settings, { allowTargetTraffic: false });
-  const failRt = await saveRuntimeState({
-    signal: "red",
-    signalMessage: "Proxy check failed — protected websites blocked",
-    activeProxy: null,
-    verifiedIp: null,
-    isVerifying: false
-  });
-  await updateBadge("red", settings);
-  await guardOpenProtectedTabs(settings, failRt);
-  return getState();
 }
 
-async function syncAllAccounts({ verifyAfter = false } = {}) {
+async function syncAllAccounts({ verifyAfter = false, clearFailed = false } = {}) {
   if (syncInFlight) return syncInFlight;
 
   syncInFlight = (async () => {
     const { accounts, settings, runtimeState } = await getState();
     if (accounts.length === 0) {
-      return ensureBestProxyAndVerify({ verifyTunnel: true });
+      return ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed });
     }
 
     const updated = [];
@@ -286,6 +354,7 @@ async function syncAllAccounts({ verifyAfter = false } = {}) {
     if (needSwitch || verifyAfter || runtimeState.signal !== "green") {
       return ensureBestProxyAndVerify({
         verifyTunnel: true,
+        clearFailed,
         reasonHint: needSwitch ? "bandwidth-or-account-sync" : "startup-or-manual-verify"
       });
     }
@@ -332,11 +401,12 @@ async function openStartupGateIfEnabled() {
 
 chrome.runtime.onInstalled.addListener(async () => {
   await ensureAlarms();
-  await syncAllAccounts({ verifyAfter: true });
+  await syncAllAccounts({ verifyAfter: true, clearFailed: true });
   await runOtaCheck();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  clearFailedProxies();
   await ensureAlarms();
   const { settings } = await getState();
   if (settings.enabled) {
@@ -348,7 +418,7 @@ chrome.runtime.onStartup.addListener(async () => {
     isVerifying: settings.enabled
   });
   await openStartupGateIfEnabled();
-  await syncAllAccounts({ verifyAfter: true });
+  await syncAllAccounts({ verifyAfter: true, clearFailed: true });
   await runOtaCheck();
 });
 
@@ -395,11 +465,7 @@ chrome.webRequest.onAuthRequired.addListener(
     authAttemptTracker.set(attemptKey, attempts);
     setTimeout(() => authAttemptTracker.delete(attemptKey), 30000);
 
-    if (attempts > 2) {
-      if (cachedActiveProxy) {
-        markProxyFailed(cachedActiveProxy.key);
-        syncAllAccounts({ verifyAfter: true });
-      }
+    if (attempts > 3) {
       callback({ cancel: true });
       return;
     }
@@ -442,7 +508,7 @@ chrome.webRequest.onHeadersReceived.addListener(
     if (errHeader && errHeader.value) {
       const reason = errHeader.value.toLowerCase();
       if (reason.includes("bandwidth") || reason.includes("invalid") || details.statusCode === 407) {
-        if (cachedActiveProxy) {
+        if (cachedActiveProxy && !verifyInFlight) {
           markProxyFailed(cachedActiveProxy.key);
           syncAllAccounts({ verifyAfter: true });
         }
@@ -454,11 +520,24 @@ chrome.webRequest.onHeadersReceived.addListener(
 );
 
 chrome.proxy.onProxyError.addListener(async (details) => {
-  if (details && details.fatal && cachedActiveProxy) {
+  // Ignore expected errors caused by fail-closed 127.0.0.1:1 or while verification is already running
+  if (!details || !details.fatal || isFailClosedActive || verifyInFlight) return;
+  const now = Date.now();
+  if (now - lastProxyErrorCheckAt < 15000) return;
+  lastProxyErrorCheckAt = now;
+
+  const { settings, runtimeState } = await getState();
+  if (!settings.enabled || runtimeState.signal !== "green" || !cachedActiveProxy) return;
+
+  // Verify whether active proxy tunnel is genuinely broken before failing over
+  try {
+    await testProxyTunnel(cachedActiveProxy, settings, { keepOpen: true });
+    await applyPacConfig(cachedActiveProxy, settings, { allowTargetTraffic: true });
+  } catch {
     markProxyFailed(cachedActiveProxy.key);
     await ensureBestProxyAndVerify({
       verifyTunnel: true,
-      reasonHint: `proxy-error: ${details.error || "fatal"}`
+      reasonHint: `proxy-error: ${details.error || "tunnel-down"}`
     });
   }
 });
@@ -502,7 +581,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         }
 
         await saveAccounts(nextAccounts);
-        const updatedState = await ensureBestProxyAndVerify({ verifyTunnel: true });
+        const updatedState = await ensureBestProxyAndVerify({
+          verifyTunnel: true,
+          clearFailed: true
+        });
         const summary = computeSummary(updatedState.accounts, updatedState.settings.switchThresholdPct);
         sendResponse({ ok: true, added, state: updatedState, summary });
         break;
@@ -512,7 +594,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const state = await getState();
         const nextAccounts = state.accounts.filter((a) => a.id !== message.accountId);
         await saveAccounts(nextAccounts);
-        const updatedState = await ensureBestProxyAndVerify({ verifyTunnel: true });
+        const updatedState = await ensureBestProxyAndVerify({
+          verifyTunnel: true,
+          clearFailed: true
+        });
         sendResponse({ ok: true, state: updatedState });
         break;
       }
@@ -527,7 +612,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           }
         }
         await saveManualProxies(merged);
-        const updatedState = await ensureBestProxyAndVerify({ verifyTunnel: true });
+        const updatedState = await ensureBestProxyAndVerify({
+          verifyTunnel: true,
+          clearFailed: true
+        });
         sendResponse({ ok: true, added: parsed.length, state: updatedState });
         break;
       }
@@ -536,13 +624,19 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const state = await getState();
         const nextManual = state.manualProxies.filter((p) => p.id !== message.proxyId);
         await saveManualProxies(nextManual);
-        const updatedState = await ensureBestProxyAndVerify({ verifyTunnel: true });
+        const updatedState = await ensureBestProxyAndVerify({
+          verifyTunnel: true,
+          clearFailed: true
+        });
         sendResponse({ ok: true, state: updatedState });
         break;
       }
 
       case "SYNC_ALL_ACCOUNTS": {
-        const updatedState = await syncAllAccounts({ verifyAfter: Boolean(message.verifyAfter) });
+        const updatedState = await syncAllAccounts({
+          verifyAfter: Boolean(message.verifyAfter),
+          clearFailed: true
+        });
         const summary = computeSummary(updatedState.accounts, updatedState.settings.switchThresholdPct);
         sendResponse({ ok: true, state: updatedState, summary });
         break;
@@ -571,6 +665,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const updatedState = needsProxyRefresh
           ? await ensureBestProxyAndVerify({
               verifyTunnel: Boolean(patch.enabled ?? prev.settings.enabled),
+              clearFailed: true,
               reasonHint: patch.enabled === true && !prev.settings.enabled ? "user-turned-on" : null
             })
           : await getState();
@@ -586,6 +681,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         });
         const updatedState = await ensureBestProxyAndVerify({
           verifyTunnel: true,
+          clearFailed: true,
           reasonHint: "user-pinned-proxy"
         });
         sendResponse({ ok: true, state: updatedState });
@@ -606,7 +702,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
 
       case "VERIFY_ACTIVE_PROXY": {
-        const updatedState = await ensureBestProxyAndVerify({ verifyTunnel: true });
+        const updatedState = await ensureBestProxyAndVerify({
+          verifyTunnel: true,
+          clearFailed: Boolean(message.clearFailed)
+        });
         sendResponse({ ok: true, state: updatedState });
         break;
       }

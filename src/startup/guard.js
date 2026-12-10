@@ -17,6 +17,7 @@ try {
 }
 
 targetEl.textContent = safeTarget || "Protected Website";
+let navigating = false;
 
 function evaluate(state) {
   const settings = (state && state.settings) || {};
@@ -24,7 +25,8 @@ function evaluate(state) {
   const sig = runtime.signal || "connecting";
 
   if (settings.enabled === false) {
-    if (safeTarget) {
+    if (safeTarget && !navigating) {
+      navigating = true;
       window.location.replace(safeTarget);
     }
     return;
@@ -35,8 +37,9 @@ function evaluate(state) {
     badgeEl.textContent = `GREEN SIGNAL • ${runtime.activeProxy.countryCode}`;
     titleEl.textContent = "Proxy Working — Opening Website...";
     msgEl.textContent = `Verified IP: ${runtime.verifiedIp || "Ready"}`;
-    if (safeTarget) {
-      setTimeout(() => window.location.replace(safeTarget), 250);
+    if (safeTarget && !navigating) {
+      navigating = true;
+      window.location.replace(safeTarget);
     }
     return;
   }
@@ -59,7 +62,7 @@ function evaluate(state) {
 }
 
 document.getElementById("btn-retry").addEventListener("click", () => {
-  chrome.runtime.sendMessage({ type: "SWITCH_NEXT_PROXY" });
+  chrome.runtime.sendMessage({ type: "VERIFY_ACTIVE_PROXY", clearFailed: true });
 });
 
 document.getElementById("btn-disable").addEventListener("click", () => {
