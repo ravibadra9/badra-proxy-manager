@@ -1,0 +1,449 @@
+import {
+  buildProxyKey,
+  computeSummary
+} from "../shared/storage.js";
+import {
+  formatBytes,
+  formatPercent,
+  maskApiKey,
+  normalizeDomainInput
+} from "../shared/format.js";
+
+function sendMsg(payload) {
+  return new Promise((resolve) => {
+    chrome.runtime.sendMessage(payload, (res) => resolve(res || {}));
+  });
+}
+
+let currentState = null;
+
+// Tabs
+document.querySelectorAll(".tab").forEach((tabBtn) => {
+  tabBtn.addEventListener("click", () => {
+    document.querySelectorAll(".tab").forEach((b) => b.classList.remove("active"));
+    document.querySelectorAll(".panel").forEach((p) => p.classList.remove("active"));
+    tabBtn.classList.add("active");
+    document.getElementById(`panel-${tabBtn.dataset.tab}`).classList.add("active");
+  });
+});
+
+function renderCountryAndCitySelectors(state) {
+  const { accounts, settings } = state;
+  const countries = new Set(["US", "GB", "DE", "CA", "FR", "NL", "SG", "AU", "ANY"]);
+  for (const acc of accounts) {
+    for (const p of acc.proxies || []) {
+      if (p.countryCode) countries.add(p.countryCode);
+    }
+  }
+
+  const selCountry = document.getElementById("sel-country");
+  selCountry.innerHTML = "";
+  for (const code of countries) {
+    const opt = document.createElement("option");
+    opt.value = code;
+    opt.textContent = code === "ANY" ? "Any Country" : code === "US" ? "US (USA - Default)" : code;
+    if (code === settings.preferredCountry) opt.selected = true;
+    selCountry.appendChild(opt);
+  }
+
+  const cities = new Set();
+  for (const acc of accounts) {
+    for (const p of acc.proxies || []) {
+      if (
+        settings.preferredCountry === "ANY" ||
+        p.countryCode === settings.preferredCountry
+      ) {
+        if (p.cityName) cities.add(p.cityName);
+      }
+    }
+  }
+
+  const selCity = document.getElementById("sel-city");
+  selCity.innerHTML = `<option value="">Auto-Pin First Working City</option>`;
+  for (const city of Array.from(cities).sort()) {
+    const opt = document.createElement("option");
+    opt.value = city;
+    opt.textContent = city;
+    if (city === settings.preferredCity) opt.selected = true;
+    selCity.appendChild(opt);
+  }
+}
+
+function renderAccounts(state) {
+  const container = document.getElementById("accounts-list");
+  container.innerHTML = "";
+  const { accounts, settings, runtimeState } = state;
+
+  if (accounts.length === 0) {
+    container.innerHTML = `<div class="hint" style="text-align:center; padding:8px;">No Webshare API keys added yet. Paste API keys above to auto-load US proxies & bandwidth.</div>`;
+    return;
+  }
+
+  for (const acc of accounts) {
+    const isActive = acc.id === runtimeState.activeAccountId;
+    const pct = formatPercent(acc.bandwidthUsedBytes, acc.bandwidthLimitBytes);
+    const card = document.createElement("div");
+    card.className = `account-card ${isActive ? "is-active" : ""}`;
+
+    const matchingProxies = (acc.proxies || []).filter(
+      (p) => settings.preferredCountry === "ANY" || p.countryCode === settings.preferredCountry
+    );
+
+    const errBox = acc.lastError ? document.createElement("div") : null;
+    if (errBox) {
+      errBox.style.color = "#f87171";
+      errBox.style.fontSize = "10.5px";
+      errBox.textContent = `Error: ${acc.lastError}`;
+    }
+
+    card.innerHTML = `
+      <div class="row-between">
+        <div>
+          <strong class="acc-label"></strong>
+          <span class="mono acc-key" style="color:#94a3b8; margin-left:4px;"></span>
+        </div>
+        <div style="display:flex; gap:6px; align-items:center;">
+          <span class="badge acc-badge"></span>
+          <button class="btn danger">Remove</button>
+        </div>
+      </div>
+      <div class="row-between" style="font-size:11px; color:#cbd5e1;">
+        <span class="acc-usage"></span>
+        <span class="acc-count"></span>
+      </div>
+      <div class="bar-bg"><div class="bar-fill ${pct >= 85 ? "warn" : ""}" style="width:${pct}%"></div></div>
+      <div class="proxy-pills"></div>
+    `;
+
+    card.querySelector(".acc-label").textContent = acc.label;
+    card.querySelector(".acc-key").textContent = maskApiKey(acc.apiKey);
+    const badge = card.querySelector(".acc-badge");
+    badge.className = `badge ${acc.status}`;
+    badge.textContent = acc.status;
+    card.querySelector(".acc-usage").textContent = `Used: ${formatBytes(acc.bandwidthUsedBytes)} / ${acc.bandwidthLimitBytes > 0 ? formatBytes(acc.bandwidthLimitBytes) : "∞"} (${pct.toFixed(1)}%)`;
+    card.querySelector(".acc-count").textContent = `${matchingProxies.length} ${settings.preferredCountry} / ${(acc.proxies || []).length} total`;
+    card.querySelector(".btn.danger").dataset.removeAcc = acc.id;
+    if (errBox) {
+      card.insertBefore(errBox, card.querySelector(".proxy-pills"));
+    }
+
+    const pillsWrap = card.querySelector(".proxy-pills");
+    for (const p of matchingProxies.slice(0, 12)) {
+      const pKey = buildProxyKey(acc.id, p.host, p.port);
+      const pill = document.createElement("button");
+      pill.className = `proxy-pill ${settings.pinnedProxyKey === pKey ? "pinned" : ""}`;
+      pill.textContent = `${p.cityName} (${p.host})`;
+      pill.title = `Pin ${p.host}:${p.port} (${p.countryCode} - ${p.cityName})`;
+      pill.addEventListener("click", async () => {
+        const res = await sendMsg({
+          type: "PIN_PROXY",
+          accountId: acc.id,
+          host: p.host,
+          port: p.port,
+          countryCode: p.countryCode,
+          cityName: p.cityName
+        });
+        if (res.state) render(res.state);
+      });
+      pillsWrap.appendChild(pill);
+    }
+
+    card.querySelector("[data-remove-acc]").addEventListener("click", async () => {
+      const res = await sendMsg({ type: "REMOVE_ACCOUNT", accountId: acc.id });
+      if (res.state) render(res.state);
+    });
+
+    container.appendChild(card);
+  }
+}
+
+function renderManualProxies(state) {
+  const wrap = document.getElementById("manual-list");
+  wrap.innerHTML = "";
+  for (const mp of state.manualProxies || []) {
+    const row = document.createElement("div");
+    row.className = "row-between";
+    row.innerHTML = `
+      <span class="mono">${mp.host}:${mp.port}</span>
+      <button class="btn danger">×</button>
+    `;
+    row.querySelector("button").addEventListener("click", async () => {
+      const res = await sendMsg({ type: "REMOVE_MANUAL_PROXY", proxyId: mp.id });
+      if (res.state) render(res.state);
+    });
+    wrap.appendChild(row);
+  }
+}
+
+function renderDomains(state) {
+  const { settings } = state;
+  document.getElementById("scope-websites").classList.toggle("active", settings.scopeMode === "websites");
+  document.getElementById("scope-all").classList.toggle("active", settings.scopeMode === "all");
+  document.getElementById("domains-section").style.display =
+    settings.scopeMode === "websites" ? "block" : "none";
+
+  const chips = document.getElementById("domains-chips");
+  chips.innerHTML = "";
+  for (const d of settings.targetDomains || []) {
+    const chip = document.createElement("span");
+    chip.className = "chip";
+    chip.innerHTML = `<span>${d}</span><button title="Remove">×</button>`;
+    chip.querySelector("button").addEventListener("click", async () => {
+      const next = (settings.targetDomains || []).filter((x) => x !== d);
+      const res = await sendMsg({ type: "UPDATE_SETTINGS", settings: { targetDomains: next } });
+      if (res.state) render(res.state);
+    });
+    chips.appendChild(chip);
+  }
+}
+
+function render(state) {
+  currentState = state;
+  const { accounts, settings, runtimeState } = state;
+  const summary = computeSummary(accounts, settings.switchThresholdPct);
+
+  document.getElementById("toggle-enabled").checked = settings.enabled !== false;
+  const sig = settings.enabled === false ? "off" : runtimeState.signal || "connecting";
+  document.getElementById("signal-dot").className = `signal-dot ${sig}`;
+  document.getElementById("signal-text").textContent =
+    settings.enabled === false ? "Proxy Disabled" : runtimeState.signalMessage || sig;
+
+  const p = runtimeState.activeProxy;
+  document.getElementById("active-proxy").textContent = p ? `${p.host}:${p.port}` : "None";
+  document.getElementById("active-loc").textContent = p
+    ? `${p.countryCode} • ${p.cityName}${runtimeState.verifiedIp ? ` (${runtimeState.verifiedIp})` : ""}`
+    : settings.preferredCountry;
+
+  const activeAcc = accounts.find((a) => a.id === runtimeState.activeAccountId);
+  if (activeAcc) {
+    const pct = formatPercent(activeAcc.bandwidthUsedBytes, activeAcc.bandwidthLimitBytes);
+    document.getElementById("active-bw").textContent =
+      activeAcc.bandwidthLimitBytes > 0
+        ? `${formatBytes(activeAcc.bandwidthUsedBytes)} / ${formatBytes(activeAcc.bandwidthLimitBytes)}`
+        : formatBytes(activeAcc.bandwidthUsedBytes);
+    const bar = document.getElementById("active-bw-bar");
+    bar.style.width = `${pct}%`;
+    bar.classList.toggle("warn", pct >= 85);
+  } else {
+    document.getElementById("active-bw").textContent = p?.isManual ? "Manual" : "—";
+    document.getElementById("active-bw-bar").style.width = "0%";
+  }
+
+  document.getElementById("all-apis").textContent = `${summary.activeApis}/${summary.totalAccounts} Active (${formatBytes(summary.totalRemainingBytes)} left)`;
+  document.getElementById("btn-hud-toggle").textContent = settings.hudVisible ? "👁 Hide HUD" : "👁 Show HUD";
+
+  // OTA banner
+  const ota = runtimeState.ota || {};
+  const otaAlert = document.getElementById("ota-alert");
+  if (ota.updateAvailable && ota.latestVersion) {
+    otaAlert.style.display = "flex";
+    document.getElementById("ota-alert-msg").textContent = `Update v${ota.latestVersion} available!`;
+    document.getElementById("ota-alert-link").href = ota.downloadUrl || ota.releaseUrl || "#";
+  } else {
+    otaAlert.style.display = "none";
+  }
+
+  document.getElementById("inp-threshold").value = settings.switchThresholdPct ?? 98;
+  document.getElementById("chk-startup-gate").checked = settings.startupGateEnabled !== false;
+  document.getElementById("chk-hud-visible").checked = settings.hudVisible !== false;
+  document.getElementById("rng-hud-opacity").value = settings.hudOpacity ?? 0.78;
+  document.getElementById("sel-hud-corner").value =
+    (settings.hudPosition && settings.hudPosition.corner) || "bottom-right";
+  document.getElementById("inp-github-repo").value = settings.githubRepo || "";
+  document.getElementById("current-version").textContent = `v${chrome.runtime.getManifest().version}`;
+
+  const otaStatus = document.getElementById("ota-status-box");
+  otaStatus.textContent = "";
+  if (ota.error) {
+    otaStatus.textContent = `OTA status: ${ota.error}`;
+  } else if (ota.updateAvailable) {
+    const strong = document.createElement("strong");
+    strong.textContent = `v${ota.latestVersion}`;
+    const link = document.createElement("a");
+    link.href = ota.downloadUrl || ota.releaseUrl || "#";
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.style.color = "#4ade80";
+    link.textContent = "Download ZIP";
+    otaStatus.append("New release ", strong, " is ready! ", link);
+  } else if (ota.latestVersion) {
+    otaStatus.textContent = `Up to date (Latest GitHub release: v${ota.latestVersion})`;
+  } else {
+    otaStatus.textContent = "Not checked yet.";
+  }
+
+  renderCountryAndCitySelectors(state);
+  renderAccounts(state);
+  renderManualProxies(state);
+  renderDomains(state);
+}
+
+// Event bindings
+document.getElementById("toggle-enabled").addEventListener("change", async (e) => {
+  const res = await sendMsg({ type: "UPDATE_SETTINGS", settings: { enabled: e.target.checked } });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-sync").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  const res = await sendMsg({ type: "SYNC_ALL_ACCOUNTS", verifyAfter: true });
+  e.target.disabled = false;
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-verify").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  const res = await sendMsg({ type: "VERIFY_ACTIVE_PROXY" });
+  e.target.disabled = false;
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-switch").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  const res = await sendMsg({ type: "SWITCH_NEXT_PROXY" });
+  e.target.disabled = false;
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-hud-toggle").addEventListener("click", async () => {
+  await sendMsg({ type: "TOGGLE_HUD" });
+  const res = await sendMsg({ type: "GET_FULL_STATE" });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-add-apis").addEventListener("click", async (e) => {
+  const input = document.getElementById("api-keys-input");
+  const text = input.value.trim();
+  if (!text) return;
+  e.target.disabled = true;
+  e.target.textContent = "Syncing API keys...";
+  const res = await sendMsg({ type: "ADD_API_KEYS", text });
+  e.target.disabled = false;
+  e.target.textContent = "+ Add & Sync API Keys";
+  input.value = "";
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-add-manual").addEventListener("click", async () => {
+  const input = document.getElementById("manual-proxies-input");
+  const text = input.value.trim();
+  if (!text) return;
+  const res = await sendMsg({ type: "ADD_MANUAL_PROXIES", text });
+  input.value = "";
+  if (res.state) render(res.state);
+});
+
+document.getElementById("sel-country").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { preferredCountry: e.target.value }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("sel-city").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { preferredCity: e.target.value, pinnedProxyKey: "" }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("inp-threshold").addEventListener("change", async (e) => {
+  const val = Math.max(50, Math.min(100, Number(e.target.value) || 98));
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { switchThresholdPct: val }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("chk-startup-gate").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { startupGateEnabled: e.target.checked }
+  });
+  if (res.state) render(res.state);
+});
+
+document.querySelectorAll(".seg").forEach((btn) => {
+  btn.addEventListener("click", async () => {
+    const res = await sendMsg({
+      type: "UPDATE_SETTINGS",
+      settings: { scopeMode: btn.dataset.scope }
+    });
+    if (res.state) render(res.state);
+  });
+});
+
+document.getElementById("btn-add-domain").addEventListener("click", async () => {
+  const inp = document.getElementById("inp-domain");
+  const dom = normalizeDomainInput(inp.value);
+  if (!dom || !currentState) return;
+  const existing = currentState.settings.targetDomains || [];
+  if (!existing.includes(dom)) {
+    const res = await sendMsg({
+      type: "UPDATE_SETTINGS",
+      settings: { targetDomains: [...existing, dom] }
+    });
+    if (res.state) render(res.state);
+  }
+  inp.value = "";
+});
+
+document.getElementById("chk-hud-visible").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { hudVisible: e.target.checked }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("rng-hud-opacity").addEventListener("input", async (e) => {
+  await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { hudOpacity: Number(e.target.value) }
+  });
+});
+
+document.getElementById("sel-hud-corner").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { hudPosition: { corner: e.target.value, x: null, y: null } }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("inp-github-repo").addEventListener("change", async (e) => {
+  const res = await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { githubRepo: e.target.value.trim() }
+  });
+  if (res.state) render(res.state);
+});
+
+document.getElementById("btn-check-ota").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  e.target.textContent = "Checking GitHub...";
+  await sendMsg({
+    type: "UPDATE_SETTINGS",
+    settings: { githubRepo: document.getElementById("inp-github-repo").value.trim() }
+  });
+  await sendMsg({ type: "CHECK_OTA" });
+  const res = await sendMsg({ type: "GET_FULL_STATE" });
+  e.target.disabled = false;
+  e.target.textContent = "Check GitHub Release Now";
+  if (res.state) render(res.state);
+});
+
+// Initial load & live storage subscription
+sendMsg({ type: "GET_FULL_STATE" }).then((res) => {
+  if (res.state) render(res.state);
+});
+
+chrome.storage.onChanged.addListener((_changes, area) => {
+  if (area !== "local") return;
+  sendMsg({ type: "GET_FULL_STATE" }).then((res) => {
+    if (res.state) render(res.state);
+  });
+});

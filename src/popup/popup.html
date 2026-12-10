@@ -1,0 +1,158 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Badra Proxy Manager</title>
+  <link rel="stylesheet" href="./popup.css" />
+</head>
+<body>
+  <div class="app">
+    <header class="top-bar">
+      <div class="brand">
+        <span class="signal-dot" id="signal-dot"></span>
+        <div>
+          <div class="brand-name">Badra Proxy Manager</div>
+          <div class="brand-sub" id="signal-text">Initializing...</div>
+        </div>
+      </div>
+      <label class="switch" title="Enable / Disable Proxy">
+        <input type="checkbox" id="toggle-enabled" />
+        <span class="slider"></span>
+      </label>
+    </header>
+
+    <div class="ota-alert" id="ota-alert" style="display:none;">
+      <span id="ota-alert-msg">New version available!</span>
+      <a id="ota-alert-link" target="_blank" rel="noopener noreferrer">Download</a>
+    </div>
+
+    <section class="status-card">
+      <div class="status-grid">
+        <div>
+          <div class="k">Active Proxy</div>
+          <div class="v mono" id="active-proxy">—</div>
+        </div>
+        <div>
+          <div class="k">Location / IP</div>
+          <div class="v" id="active-loc">—</div>
+        </div>
+        <div>
+          <div class="k">Account BW</div>
+          <div class="v" id="active-bw">—</div>
+        </div>
+        <div>
+          <div class="k">All APIs</div>
+          <div class="v" id="all-apis">—</div>
+        </div>
+      </div>
+      <div class="bar-bg"><div class="bar-fill" id="active-bw-bar" style="width:0%"></div></div>
+      <div class="quick-actions">
+        <button class="btn sm" id="btn-sync">↻ Sync APIs</button>
+        <button class="btn sm" id="btn-verify">✓ Verify IP</button>
+        <button class="btn sm" id="btn-switch">⇄ Next Proxy</button>
+        <button class="btn sm" id="btn-hud-toggle">👁 HUD</button>
+      </div>
+    </section>
+
+    <nav class="tabs">
+      <button class="tab active" data-tab="accounts">APIs & Proxies</button>
+      <button class="tab" data-tab="routing">Location & Sites</button>
+      <button class="tab" data-tab="hud">HUD & OTA</button>
+    </nav>
+
+    <main class="tab-panels">
+      <!-- TAB 1: ACCOUNTS & PROXIES -->
+      <section class="panel active" id="panel-accounts">
+        <div class="box">
+          <label class="field-lbl">Paste Webshare API Key(s) — one per line (unlimited accounts)</label>
+          <textarea id="api-keys-input" rows="2" placeholder="v7enzzo10uwsgnrfobk4zmmms8osp6vp4ptsom8u&#10;another_api_key_here"></textarea>
+          <button class="btn primary full" id="btn-add-apis">+ Add & Sync API Keys</button>
+        </div>
+
+        <div id="accounts-list" class="stack"></div>
+
+        <details class="box">
+          <summary class="field-lbl" style="cursor:pointer;">Manual Proxies Fallback (IP:PORT:USER:PASS)</summary>
+          <textarea id="manual-proxies-input" rows="2" placeholder="45.38.107.97:6014:user:pass" style="margin-top:8px;"></textarea>
+          <button class="btn full" id="btn-add-manual">+ Add Manual Proxies</button>
+          <div id="manual-list" class="stack" style="margin-top:8px;"></div>
+        </details>
+      </section>
+
+      <!-- TAB 2: LOCATION & ROUTING -->
+      <section class="panel" id="panel-routing">
+        <div class="box stack">
+          <div class="row-between">
+            <label class="field-lbl">Country (Default: USA)</label>
+            <select id="sel-country"></select>
+          </div>
+          <div class="row-between">
+            <label class="field-lbl">Sticky City / Location</label>
+            <select id="sel-city"></select>
+          </div>
+          <div class="row-between">
+            <label class="field-lbl">Auto-switch Threshold (%)</label>
+            <input type="number" id="inp-threshold" min="50" max="100" value="98" class="num-input" />
+          </div>
+          <label class="check-row">
+            <input type="checkbox" id="chk-startup-gate" />
+            <span>Show Green Signal check screen on browser startup</span>
+          </label>
+        </div>
+
+        <div class="box stack">
+          <label class="field-lbl">Proxy Routing Scope</label>
+          <div class="seg-group">
+            <button class="seg" id="scope-websites" data-scope="websites">Selected Websites Only</button>
+            <button class="seg" id="scope-all" data-scope="all">All Browser Traffic</button>
+          </div>
+
+          <div id="domains-section">
+            <div class="domain-input-row">
+              <input type="text" id="inp-domain" placeholder="e.g. muse.ai or *.youtube.com" />
+              <button class="btn primary" id="btn-add-domain">Add</button>
+            </div>
+            <div class="chips" id="domains-chips"></div>
+            <div class="hint">Non-listed websites use normal direct internet (0 proxy bandwidth used).</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: HUD & OTA -->
+      <section class="panel" id="panel-hud">
+        <div class="box stack">
+          <label class="check-row">
+            <input type="checkbox" id="chk-hud-visible" />
+            <span>Show Transparent Floating HUD on pages (Alt+Shift+H)</span>
+          </label>
+          <div class="row-between">
+            <label class="field-lbl">HUD Transparency</label>
+            <input type="range" id="rng-hud-opacity" min="0.3" max="1" step="0.05" />
+          </div>
+          <div class="row-between">
+            <label class="field-lbl">Corner Position</label>
+            <select id="sel-hud-corner">
+              <option value="bottom-right">Bottom Right</option>
+              <option value="bottom-left">Bottom Left</option>
+              <option value="top-right">Top Right</option>
+              <option value="top-left">Top Left</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="box stack">
+          <div class="row-between">
+            <span class="field-lbl">GitHub OTA Updates</span>
+            <span class="badge" id="current-version">v1.0.0</span>
+          </div>
+          <input type="text" id="inp-github-repo" placeholder="owner/repo (e.g. ravibadra9/badra-proxy-manager)" />
+          <button class="btn primary full" id="btn-check-ota">Check GitHub Release Now</button>
+          <div id="ota-status-box" class="hint"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+  <script type="module" src="./popup.js"></script>
+</body>
+</html>
