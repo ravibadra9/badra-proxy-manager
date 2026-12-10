@@ -222,11 +222,13 @@ function render(state) {
   const otaAlert = document.getElementById("ota-alert");
   if (ota.updateAvailable && ota.latestVersion) {
     otaAlert.style.display = "flex";
-    document.getElementById("ota-alert-msg").textContent = `Update v${ota.latestVersion} available!`;
-    document.getElementById("ota-alert-link").href = ota.downloadUrl || ota.releaseUrl || "#";
+    document.getElementById("ota-alert-msg").textContent = `New version v${ota.latestVersion} available!`;
   } else {
     otaAlert.style.display = "none";
   }
+  document.getElementById("btn-open-updater").style.display =
+    ota.updateAvailable && ota.latestVersion ? "block" : "none";
+  renderUpdateDone();
 
   document.getElementById("inp-threshold").value = settings.switchThresholdPct ?? 98;
   document.getElementById("chk-startup-gate").checked = settings.startupGateEnabled !== false;
@@ -244,13 +246,7 @@ function render(state) {
   } else if (ota.updateAvailable) {
     const strong = document.createElement("strong");
     strong.textContent = `v${ota.latestVersion}`;
-    const link = document.createElement("a");
-    link.href = ota.downloadUrl || ota.releaseUrl || "#";
-    link.target = "_blank";
-    link.rel = "noopener noreferrer";
-    link.style.color = "#4ade80";
-    link.textContent = "Download ZIP";
-    otaStatus.append("New release ", strong, " is ready! ", link);
+    otaStatus.append("New release ", strong, " is ready — click Update Now.");
   } else if (ota.latestVersion) {
     otaStatus.textContent = `Up to date (Latest GitHub release: v${ota.latestVersion})`;
   } else {
@@ -407,6 +403,31 @@ document.getElementById("btn-check-ota").addEventListener("click", async (e) => 
   e.target.disabled = false;
   e.target.textContent = "Check GitHub Release Now";
   if (res.state) render(res.state);
+});
+
+// One-click OTA updater
+async function renderUpdateDone() {
+  const { lastUpdate } = await chrome.storage.local.get("lastUpdate");
+  const box = document.getElementById("update-done");
+  if (!lastUpdate || lastUpdate.seen) {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "flex";
+  box.classList.toggle("err", Boolean(lastUpdate.error));
+  document.getElementById("update-done-msg").textContent = lastUpdate.error
+    ? `⚠ ${lastUpdate.error}`
+    : `🎉 New version installed: v${lastUpdate.to} (was v${lastUpdate.from})`;
+}
+
+function openUpdater() {
+  sendMsg({ type: "OPEN_UPDATER" }).then(() => window.close());
+}
+document.getElementById("ota-alert-btn").addEventListener("click", openUpdater);
+document.getElementById("btn-open-updater").addEventListener("click", openUpdater);
+document.getElementById("update-done-close").addEventListener("click", async () => {
+  await sendMsg({ type: "DISMISS_UPDATE_NOTICE" });
+  renderUpdateDone();
 });
 
 // Initial load & live storage subscription

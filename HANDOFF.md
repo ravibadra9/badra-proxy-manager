@@ -1,6 +1,6 @@
 # Badra Proxy Manager — Technical Handoff & Architecture Guide
 
-> **Version:** `1.0.6` (Chrome Manifest V3)  
+> **Version:** `1.0.7` (Chrome Manifest V3)  
 > **Repository:** `ravibadra9/badra-proxy-manager`  
 > **Purpose:** Multi-account Webshare proxy manager with sticky location pinning, automatic bandwidth/error failover, fail-closed global proxy guard, live latency + Mbps speed testing, translucent floating HUD, startup verification gate, and GitHub OTA release checks.
 
@@ -87,7 +87,9 @@ On HTTPS `CONNECT` tunnels, Chromium collapses `402` into `net::ERR_TUNNEL_CONNE
 - Checks `https://api.github.com/repos/<owner>/<repo>/releases/latest` every 6 hours (`chrome.alarms`) and on demand.
 - Compares `tag_name` semver against `chrome.runtime.getManifest().version`.
 - When a tag `vX.Y.Z` is pushed to GitHub, `.github/workflows/release.yml` automatically packages `manifest.json`, `icons/`, `src/`, `README.md`, and `HANDOFF.md` into `badra-proxy-manager-vX.Y.Z.zip` and attaches it to the GitHub Release.
-- *Platform note:* Unpacked Chrome extensions cannot self-overwrite files on disk; the extension notifies in Popup & HUD and provides a 1-click ZIP download link.
+- **One-click install (v1.0.7+):** `src/update/update.html` + `src/shared/updater.js` + `src/shared/zip.js`. "Update Now" (popup/HUD -> `OPEN_UPDATER`) opens the updater tab, which downloads the release zip, verifies CRC + manifest name + newer version, and writes the files into the extension folder via the File System Access API (folder handle saved in IndexedDB `badra-updater`; picked once, validated by writing `badra-folder-check.txt` and reading it back through `chrome-extension://`). `manifest.json` is written last; any write error rolls every file back. It then stores `pendingUpdate` and calls `chrome.runtime.reload()`; `finishPendingUpdate()` in `background.js` turns that into `lastUpdate`, which the popup shows as "New version installed".
+- **Key backup:** `src/shared/backup.js` mirrors API keys, manual proxies and main settings to `chrome.storage.sync` (`badraBackupV1`) and restores them on a fresh install when local storage is empty.
+- *Platform note:* the release zip must keep `manifest.json` at the zip root (current workflow does). Normal updates never touch `chrome.storage.local`.
 
 ---
 

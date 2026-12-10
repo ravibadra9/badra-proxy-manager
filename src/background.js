@@ -20,6 +20,7 @@ import {
   selectBestProxy
 } from "./shared/proxySelector.js";
 import { checkGithubOtaRelease } from "./shared/ota.js";
+import { backupToSync, restoreFromSyncIfEmpty } from "./shared/backup.js";
 
 const ALARM_POLL = "badra-poll-webshare";
 const ALARM_OTA = "badra-check-ota";
@@ -533,7 +534,65 @@ async function openStartupGateIfEnabled() {
 
 // --- Top-level Chrome MV3 Event Listeners ---
 
-chrome.runtime.onInstalled.addListener(async () => {
+// --- One-click OTA: finish an update after chrome.runtime.reload() ---
+async function finishPendingUpdate() {
+  const { pendingUpdate } = await chrome.storage.local.get("pendingUpdate");
+  if (!pendingUpdate) return;
+  await chrome.storage.local.remove("pendingUpdate");
+  const running = chrome.runtime.getManifest().version;
+  if (running !== pendingUpdate.to) {
+    await chrome.storage.local.set({
+      lastUpdate: {
+        from: pendingUpdate.from,
+        to: running,
+        at: Date.now(),
+        seen: false,
+        error: `Update files were written, but Chrome is still running v${running}. Re-select the extension folder in the updater.`
+      }
+    });
+    return;
+  }
+  await chrome.storage.local.set({
+    lastUpdate: { from: pendingUpdate.from, to: running, at: Date.now(), seen: false, error: null }
+  });
+  // Show "New version installed" right away: the popup if Chrome allows it,
+  // otherwise the updater's "done" page in a tab.
+  try {
+    await chrome.action.openPopup();
+  } catch {
+    try {
+      await chrome.tabs.create({ url: chrome.runtime.getURL("src/update/update.html?done=1") });
+    } catch {
+      // popup banner will still show it
+    }
+  }
+}
+
+async function openUpdaterTab() {
+  const base = chrome.runtime.getURL("src/update/update.html");
+  const existing = await chrome.tabs.query({ url: `${base}*` });
+  if (existing.length > 0 && existing[0].id) {
+    await chrome.tabs.update(existing[0].id, { active: true, url: `${base}?auto=1` });
+    return;
+  }
+  await chrome.tabs.create({ url: `${base}?auto=1`, active: true });
+}
+
+finishPendingUpdate().catch(() => {});
+
+// Keep an off-device backup of API keys / manual proxies / settings so they come
+// back automatically even if the extension is removed and loaded again.
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+  if (changes.accounts || changes.manualProxies || changes.settings) {
+    backupToSync().catch(() => {});
+  }
+});
+
+chrome.runtime.onInstalled.addListener(async (details) => {
+  if (details?.reason === "install") {
+    await restoreFromSyncIfEmpty().catch(() => false);
+  }
   await ensureAlarms();
   await syncAllAccounts({ verifyAfter: true, clearFailed: true });
   await runOtaCheck();
@@ -913,6 +972,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       case "CHECK_OTA": {
         const ota = await runOtaCheck();
         sendResponse({ ok: true, ota });
+        break;
+      }
+
+      case "OPEN_UPDATER": {
+        await openUpdaterTab();
+        sendResponse({ ok: true });
+        break;
+      }
+
+      case "DISMISS_UPDATE_NOTICE": {
+        const { lastUpdate } = await chrome.storage.local.get("lastUpdate");
+        if (lastUpdate) {
+          await chrome.storage.local.set({ lastUpdate: { ...lastUpdate, seen: true } });
+        }
+        sendResponse({ ok: true });
         break;
       }
 

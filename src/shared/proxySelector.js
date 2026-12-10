@@ -11,7 +11,8 @@ const SYSTEM_BYPASS_HOSTS = [
   "proxy.webshare.io",
   "api.github.com",
   "github.com",
-  "objects.githubusercontent.com"
+  "objects.githubusercontent.com",
+  "release-assets.githubusercontent.com"
 ];
 
 // Private / link-local IPv4 literals (router pages, LAN devices) never go through the proxy.

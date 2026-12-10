@@ -244,9 +244,9 @@
         <span class="label">Mode</span>
         <span class="pill" id="hud-scope">Global</span>
       </div>
-      <a class="ota-banner" id="hud-ota" target="_blank" rel="noopener noreferrer" style="display:none;">
+      <a class="ota-banner" id="hud-ota" href="#" style="display:none;">
         <span id="hud-ota-text">Update Available</span>
-        <span>↗</span>
+        <span>Update Now ⟳</span>
       </a>
     </div>
   `;
@@ -379,14 +379,23 @@
 
     if (runtime.ota && runtime.ota.updateAvailable && runtime.ota.latestVersion) {
       otaEl.style.display = "flex";
-      otaEl.href = runtime.ota.releaseUrl || "#";
-      otaTextEl.textContent = `Update v${runtime.ota.latestVersion} available`;
+      otaTextEl.textContent = `New version v${runtime.ota.latestVersion}`;
     } else {
       otaEl.style.display = "none";
     }
   }
 
   // Controls
+  shadow.getElementById("hud-ota").addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    try {
+      chrome.runtime.sendMessage({ type: "OPEN_UPDATER" });
+    } catch {
+      // extension was just reloaded; this old HUD copy is orphaned
+    }
+  });
+
   shadow.getElementById("hud-power").addEventListener("click", async (e) => {
     e.stopPropagation();
     const res = await chrome.storage.local.get("settings");

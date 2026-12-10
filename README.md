@@ -16,6 +16,15 @@ Smart Chrome (Manifest V3) extension for managing multiple Webshare proxy accoun
 3. Click **Load unpacked** and select this folder
 4. Open **Badra Proxy Manager**, paste your Webshare API key(s), and click **+ Add & Sync API Keys**.
 
+## One-Click Updates (v1.0.7+)
+1. When a new release is out, the popup and HUD show **New version vX.Y.Z available — Update Now**.
+2. Click **Update Now**. The updater tab downloads the release from GitHub, verifies it, writes it into the extension folder and restarts the extension.
+3. The popup then shows **🎉 New version installed: vX.Y.Z**. Your API keys, proxies and settings are kept.
+
+The first time only, Chrome asks you to pick the extension folder (the one you loaded in `chrome://extensions`) and click **Allow**. After that, updates take one click (sometimes Chrome asks for **Allow** again after a browser restart).
+
+API keys are also backed up to your Chrome profile sync, so if you remove the extension and load the same folder again, they come back automatically.
+
 ## Publishing an OTA Update on GitHub
 1. Bump `"version"` in `manifest.json` (e.g. `1.0.1`)
 2. Commit and push a matching tag:

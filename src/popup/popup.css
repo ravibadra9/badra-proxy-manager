@@ -69,7 +69,33 @@ input:checked + .slider::before { transform: translateX(20px); }
   font-size: 11.5px;
   color: #86efac;
 }
-.ota-alert a {
+.ota-alert.done {
+  background: rgba(59, 130, 246, 0.16);
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #bfdbfe;
+  font-weight: 600;
+}
+.ota-alert.done.err {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fecaca;
+}
+.ota-x {
+  background: transparent;
+  border: 0;
+  color: inherit;
+  cursor: pointer;
+  font-size: 12px;
+  padding: 0 2px 0 8px;
+}
+.ota-btn {
+  border: 0;
+  cursor: pointer;
+  font-size: 11.5px;
+  font-family: inherit;
+}
+.ota-alert a,
+.ota-btn {
   color: #fff;
   background: #16a34a;
   padding: 3px 8px;

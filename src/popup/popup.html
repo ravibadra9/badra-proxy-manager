@@ -25,9 +25,14 @@
       </div>
     </header>
 
+    <div class="ota-alert done" id="update-done" style="display:none;">
+      <span id="update-done-msg">🎉 New version installed</span>
+      <button type="button" class="ota-x" id="update-done-close" title="Dismiss">✕</button>
+    </div>
+
     <div class="ota-alert" id="ota-alert" style="display:none;">
       <span id="ota-alert-msg">New version available!</span>
-      <a id="ota-alert-link" target="_blank" rel="noopener noreferrer">Download</a>
+      <button type="button" class="ota-btn" id="ota-alert-btn">Update Now</button>
     </div>
 
     <section class="status-card">
@@ -147,6 +152,7 @@
           </div>
           <input type="text" id="inp-github-repo" placeholder="owner/repo (e.g. ravibadra9/badra-proxy-manager)" />
           <button class="btn primary full" id="btn-check-ota">Check GitHub Release Now</button>
+          <button class="btn full" id="btn-open-updater" style="display:none;">Update Now (one click)</button>
           <div id="ota-status-box" class="hint"></div>
         </div>
       </section>
