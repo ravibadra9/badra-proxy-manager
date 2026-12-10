@@ -16,10 +16,13 @@
           <div class="brand-sub" id="signal-text">Initializing...</div>
         </div>
       </div>
-      <label class="switch" title="Enable / Disable Proxy">
-        <input type="checkbox" id="toggle-enabled" />
-        <span class="slider"></span>
-      </label>
+      <div style="display:flex; align-items:center; gap:7px;">
+        <span class="badge active" id="power-state-pill">ON</span>
+        <label class="switch" title="Turn Extension ON / OFF">
+          <input type="checkbox" id="toggle-enabled" />
+          <span class="slider"></span>
+        </label>
+      </div>
     </header>
 
     <div class="ota-alert" id="ota-alert" style="display:none;">
@@ -109,12 +112,13 @@
           </div>
 
           <div id="domains-section">
+            <label class="field-lbl" style="margin-bottom:4px;">Protected &amp; Custom Websites (Only open when proxy is working)</label>
             <div class="domain-input-row">
-              <input type="text" id="inp-domain" placeholder="e.g. muse.ai or *.youtube.com" />
-              <button class="btn primary" id="btn-add-domain">Add</button>
+              <input type="text" id="inp-domain" placeholder="Add custom site e.g. openai.com or *.site.com" />
+              <button class="btn primary" id="btn-add-domain">+ Add</button>
             </div>
             <div class="chips" id="domains-chips"></div>
-            <div class="hint">Non-listed websites use normal direct internet (0 proxy bandwidth used).</div>
+            <div class="hint">When ON: first checks proxy health; only if working do listed sites open via proxy. Other sites stay on normal internet.</div>
           </div>
         </div>
       </section>

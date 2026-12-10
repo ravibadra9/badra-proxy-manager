@@ -202,8 +202,12 @@ function render(state) {
   const { accounts, settings, runtimeState } = state;
   const summary = computeSummary(accounts, settings.switchThresholdPct);
 
-  document.getElementById("toggle-enabled").checked = settings.enabled !== false;
-  const sig = settings.enabled === false ? "off" : runtimeState.signal || "connecting";
+  const isEnabled = settings.enabled !== false;
+  document.getElementById("toggle-enabled").checked = isEnabled;
+  const powerPill = document.getElementById("power-state-pill");
+  powerPill.textContent = isEnabled ? "ON" : "OFF";
+  powerPill.className = `badge ${isEnabled ? "active" : "exhausted"}`;
+  const sig = !isEnabled ? "off" : runtimeState.signal || "connecting";
   document.getElementById("signal-dot").className = `signal-dot ${sig}`;
   document.getElementById("signal-text").textContent =
     settings.enabled === false ? "Proxy Disabled" : runtimeState.signalMessage || sig;
@@ -389,6 +393,13 @@ document.getElementById("btn-add-domain").addEventListener("click", async () => 
     if (res.state) render(res.state);
   }
   inp.value = "";
+});
+
+document.getElementById("inp-domain").addEventListener("keydown", (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    document.getElementById("btn-add-domain").click();
+  }
 });
 
 document.getElementById("chk-hud-visible").addEventListener("change", async (e) => {

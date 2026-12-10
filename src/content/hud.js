@@ -108,6 +108,22 @@
       padding: 0;
     }
     .btn-icon:hover { background: rgba(255, 255, 255, 0.2); color: #fff; }
+    .btn-power {
+      border: 1px solid rgba(34, 197, 94, 0.45);
+      background: rgba(34, 197, 94, 0.2);
+      color: #86efac;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: 6px;
+      font-size: 10px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .btn-power.off {
+      border-color: rgba(148, 163, 184, 0.35);
+      background: rgba(148, 163, 184, 0.14);
+      color: #cbd5e1;
+    }
     .hud-body {
       margin-top: 8px;
       display: flex;
@@ -180,6 +196,7 @@
         <span id="hud-brand">Badra Proxy</span>
       </div>
       <div class="hud-actions">
+        <button class="btn-power" id="hud-power" title="Turn Extension ON / OFF">ON</button>
         <button class="btn-icon" id="hud-collapse" title="Collapse/Expand">−</button>
         <button class="btn-icon" id="hud-hide" title="Hide HUD (Alt+Shift+H to restore)">×</button>
       </div>
@@ -286,6 +303,15 @@
       brandEl.textContent = "Badra Proxy";
     }
 
+    const powerBtn = shadow.getElementById("hud-power");
+    if (settings.enabled === false) {
+      powerBtn.textContent = "OFF";
+      powerBtn.classList.add("off");
+    } else {
+      powerBtn.textContent = "ON";
+      powerBtn.classList.remove("off");
+    }
+
     if (proxy) {
       locEl.textContent = `${proxy.countryCode} • ${proxy.cityName || "Unknown"}`;
       proxyEl.textContent = `${proxy.host}:${proxy.port}`;
@@ -347,6 +373,16 @@
   }
 
   // Controls
+  shadow.getElementById("hud-power").addEventListener("click", async (e) => {
+    e.stopPropagation();
+    const res = await chrome.storage.local.get("settings");
+    const curr = (res && res.settings) || {};
+    chrome.runtime.sendMessage({
+      type: "UPDATE_SETTINGS",
+      settings: { enabled: curr.enabled === false }
+    });
+  });
+
   shadow.getElementById("hud-hide").addEventListener("click", (e) => {
     e.stopPropagation();
     chrome.runtime.sendMessage({ type: "TOGGLE_HUD", visible: false });

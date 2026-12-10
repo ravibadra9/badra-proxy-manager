@@ -1,5 +1,5 @@
 /**
- * Sticky proxy selection & Chrome PAC script generator.
+ * Sticky proxy selection, domain matching, and fail-closed Chrome PAC script generator.
  */
 
 import { buildProxyKey, isAccountExhausted } from "./storage.js";
@@ -127,14 +127,69 @@ export function selectBestProxy({
 }
 
 /**
- * Build a Chrome PAC script that routes either all traffic or only targetDomains through proxy.
+ * Check if a hostname is a system bypass host (Webshare API, GitHub OTA, localhost).
  */
-export function buildPacScript({ proxy, settings, includeVerificationHosts = false }) {
-  if (!settings.enabled || !proxy || !proxy.host || !proxy.port) {
+export function isSystemBypassHost(hostname) {
+  const host = String(hostname || "").toLowerCase();
+  if (!host || !host.includes(".")) return true;
+  return SYSTEM_BYPASS_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
+}
+
+/**
+ * Check if a hostname matches the configured targetDomains (or all non-bypass sites in "all" mode).
+ */
+export function isUrlProtectedBySettings(url, settings) {
+  if (!settings || settings.enabled === false) return false;
+  let host = "";
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+    host = parsed.hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+
+  if (isSystemBypassHost(host)) return false;
+  if (settings.scopeMode === "all") return true;
+
+  const domains = Array.isArray(settings.targetDomains) ? settings.targetDomains : [];
+  return domains.some((raw) => {
+    const d = String(raw || "").trim().toLowerCase();
+    if (!d) return false;
+    if (d.includes("*")) {
+      const re = new RegExp(`^${d.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`);
+      return re.test(host);
+    }
+    const base = d.startsWith("www.") ? d.slice(4) : d;
+    return host === d || host === base || host.endsWith(`.${base}`);
+  });
+}
+
+/**
+ * Build a Chrome PAC script that routes either all traffic or only targetDomains through proxy.
+ * When allowTargetTraffic is false while enabled=true, protected traffic fails closed (127.0.0.1:1)
+ * so target sites never leak over the user's real IP before proxy verification passes.
+ */
+export function buildPacScript({
+  proxy,
+  settings,
+  includeVerificationHosts = false,
+  allowTargetTraffic = true
+}) {
+  if (!settings.enabled) {
     return `function FindProxyForURL(url, host) { return "DIRECT"; }`;
   }
 
-  const proxyDirective = `PROXY ${proxy.host}:${proxy.port}`;
+  const activeDirective =
+    allowTargetTraffic && proxy && proxy.host && proxy.port
+      ? `PROXY ${proxy.host}:${proxy.port}`
+      : "PROXY 127.0.0.1:1";
+
+  const verifyDirective =
+    includeVerificationHosts && proxy && proxy.host && proxy.port
+      ? `PROXY ${proxy.host}:${proxy.port}`
+      : null;
+
   const bypassChecks = SYSTEM_BYPASS_HOSTS.map(
     (h) => `host === "${h}" || dnsDomainIs(host, ".${h}")`
   ).join(" || ");
@@ -143,16 +198,13 @@ export function buildPacScript({ proxy, settings, includeVerificationHosts = fal
     .map((d) => String(d || "").trim().toLowerCase())
     .filter(Boolean);
 
-  if (includeVerificationHosts) {
-    domains.push("api.ipify.org");
-  }
-
   const domainMatcherBody = domains
     .map((d) => {
       if (d.includes("*")) {
         return `if (shExpMatch(host, ${JSON.stringify(d)})) return true;`;
       }
-      return `if (host === ${JSON.stringify(d)} || dnsDomainIs(host, ${JSON.stringify("." + d)})) return true;`;
+      const base = d.startsWith("www.") ? d.slice(4) : d;
+      return `if (host === ${JSON.stringify(d)} || host === ${JSON.stringify(base)} || dnsDomainIs(host, ${JSON.stringify("." + base)})) return true;`;
     })
     .join("\n    ");
 
@@ -165,6 +217,11 @@ function FindProxyForURL(url, host) {
     return "DIRECT";
   }
   ${
+    verifyDirective
+      ? `if (host === "api.ipify.org") { return "${verifyDirective}"; }`
+      : ""
+  }
+  ${
     isWebsiteOnly
       ? `
   function matchesTarget(host) {
@@ -172,10 +229,10 @@ function FindProxyForURL(url, host) {
     return false;
   }
   if (matchesTarget(host)) {
-    return "${proxyDirective}";
+    return "${activeDirective}";
   }
   return "DIRECT";`
-      : `return "${proxyDirective}";`
+      : `return "${activeDirective}";`
   }
 }
 `.trim();
