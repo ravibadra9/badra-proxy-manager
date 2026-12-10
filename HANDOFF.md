@@ -1,6 +1,6 @@
 # Badra Proxy Manager — Technical Handoff & Architecture Guide
 
-> **Version:** `1.0.5` (Chrome Manifest V3)  
+> **Version:** `1.0.6` (Chrome Manifest V3)  
 > **Repository:** `ravibadra9/badra-proxy-manager`  
 > **Purpose:** Multi-account Webshare proxy manager with sticky location pinning, automatic bandwidth/error failover, fail-closed global proxy guard, live latency + Mbps speed testing, translucent floating HUD, startup verification gate, and GitHub OTA release checks.
 
@@ -105,3 +105,5 @@ On HTTPS `CONNECT` tunnels, Chromium collapses `402` into `net::ERR_TUNNEL_CONNE
 2. **Do NOT remove `isFailClosedActive` guard in `onProxyError`:** Without it, intentional `PROXY 127.0.0.1:1` blocks during verification trigger `onProxyError` and blacklist healthy proxies.
 3. **`hud.js` must remain a classic non-module script** (no `import`/`export` syntax), because MV3 `content_scripts` entries do not load as ES modules by default.
 4. **Testing:** Run `node --check` on all `.js` files and test with a live Chromium instance over CDP (`--load-extension`) or `chrome://extensions` Developer Mode.
+5. **Do NOT call `chrome.proxy.settings.set` with an unchanged PAC:** every call makes Chromium drop open connections (`ERR_NETWORK_CHANGED`). `applyPacConfig()` de-duplicates via `lastAppliedPac`; keep the test PAC byte-identical to the live PAC (v1.0.6).
+6. **Only Webshare-tagged 402s count as bandwidth exhaustion:** `onHeadersReceived` requires an `X-Webshare-*` header; transient Webshare API errors (timeout/429/5xx) keep the account's last known proxies instead of marking it `error` (v1.0.6).

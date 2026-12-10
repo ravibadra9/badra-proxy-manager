@@ -14,6 +14,10 @@ const SYSTEM_BYPASS_HOSTS = [
   "objects.githubusercontent.com"
 ];
 
+// Private / link-local IPv4 literals (router pages, LAN devices) never go through the proxy.
+const PRIVATE_IPV4_RE =
+  /^(10\.\d+\.\d+\.\d+|127\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|169\.254\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+)$/;
+
 function isCountryMatch(proxyCountry, preferredCountry) {
   if (!preferredCountry || preferredCountry === "ANY") return true;
   return (proxyCountry || "").toUpperCase() === preferredCountry.toUpperCase();
@@ -132,6 +136,7 @@ export function selectBestProxy({
 export function isSystemBypassHost(hostname) {
   const host = String(hostname || "").toLowerCase();
   if (!host || !host.includes(".")) return true;
+  if (PRIVATE_IPV4_RE.test(host)) return true;
   return SYSTEM_BYPASS_HOSTS.some((h) => host === h || host.endsWith(`.${h}`));
 }
 
@@ -172,8 +177,12 @@ export function buildPacScript({
       ? `PROXY ${proxy.host}:${proxy.port}`
       : "PROXY 127.0.0.1:1";
 
+  // When all traffic already goes through this proxy, the extra verification-host
+  // rule is redundant; leaving it out keeps the test PAC byte-identical to the live
+  // PAC so Chrome does not reset connections when the check turns green.
+  const allTrafficViaProxy = activeDirective !== "PROXY 127.0.0.1:1";
   const verifyDirective =
-    includeVerificationHosts && proxy && proxy.host && proxy.port
+    includeVerificationHosts && !allTrafficViaProxy && proxy && proxy.host && proxy.port
       ? `PROXY ${proxy.host}:${proxy.port}`
       : null;
 
@@ -184,7 +193,10 @@ export function buildPacScript({
   return `
 function FindProxyForURL(url, host) {
   host = (host || "").toLowerCase();
-  if (isPlainHostName(host) || ${bypassChecks}) {
+  if (isPlainHostName(host) || host === "::1" || ${bypassChecks}) {
+    return "DIRECT";
+  }
+  if (${PRIVATE_IPV4_RE.toString()}.test(host)) {
     return "DIRECT";
   }
   ${

@@ -6,6 +6,7 @@ import {
   buildProxyKey,
   computeSummary,
   getState,
+  queueWrite,
   saveAccounts,
   saveManualProxies,
   saveRuntimeState,
@@ -23,12 +24,15 @@ import { checkGithubOtaRelease } from "./shared/ota.js";
 const ALARM_POLL = "badra-poll-webshare";
 const ALARM_OTA = "badra-check-ota";
 const FAILED_TTL_MS = 2 * 60 * 1000;
+const EXHAUSTED_COOLDOWN_MS = 30 * 60 * 1000;
+const PAC_SETTLE_MS = 400;
 
 let cachedActiveProxy = null;
 let isFailClosedActive = false;
 let verifyInFlight = null;
 let syncInFlight = null;
 let lastProxyErrorCheckAt = 0;
+let lastAppliedPac = null;
 
 const failedProxyTimestamps = new Map();
 const authAttemptTracker = new Map();
@@ -64,13 +68,29 @@ async function applyPacConfig(
   settings,
   { includeVerificationHosts = false, allowTargetTraffic = false } = {}
 ) {
-  isFailClosedActive = Boolean(settings.enabled && !allowTargetTraffic);
+  const blocked = Boolean(settings.enabled && !(allowTargetTraffic && proxy));
+  isFailClosedActive = blocked;
   const pacScript = buildPacScript({
     proxy,
     settings,
     includeVerificationHosts,
     allowTargetTraffic
   });
+
+  // Re-applying the same proxy config makes Chrome drop every open connection
+  // (ERR_NETWORK_CHANGED). Only call settings.set when the PAC really changes.
+  if (lastAppliedPac === null) {
+    try {
+      const current = await chrome.proxy.settings.get({ incognito: false });
+      lastAppliedPac = current?.value?.pacScript?.data ?? "";
+    } catch {
+      lastAppliedPac = "";
+    }
+  }
+  if (lastAppliedPac === pacScript) {
+    return false;
+  }
+  lastAppliedPac = pacScript;
   await chrome.proxy.settings.set({
     value: {
       mode: "pac_script",
@@ -78,6 +98,9 @@ async function applyPacConfig(
     },
     scope: "regular"
   });
+  // Persist so the tab guard still knows the real state after the service worker sleeps.
+  await saveRuntimeState({ trafficBlocked: blocked });
+  return true;
 }
 
 async function updateBadge(signal, settings) {
@@ -101,18 +124,21 @@ async function updateBadge(signal, settings) {
 
 async function markAccountExhaustedInStorage(accountId, reasonText) {
   if (!accountId || accountId === "manual") return;
-  const { accounts } = await getState();
-  const next = accounts.map((acc) =>
-    acc.id === accountId
-      ? {
-          ...acc,
-          status: "exhausted",
-          throttled: true,
-          lastError: reasonText || "Bandwidth limit reached (402)"
-        }
-      : acc
-  );
-  await saveAccounts(next);
+  await queueWrite(async () => {
+    const { accounts } = await getState();
+    const next = accounts.map((acc) =>
+      acc.id === accountId
+        ? {
+            ...acc,
+            status: "exhausted",
+            throttled: true,
+            exhaustedUntil: Date.now() + EXHAUSTED_COOLDOWN_MS,
+            lastError: reasonText || "Bandwidth limit reached (402)"
+          }
+        : acc
+    );
+    await saveAccounts(next);
+  });
 }
 
 async function fetchIpWithTimeout(url, parser) {
@@ -149,14 +175,31 @@ async function fetchIpWithTimeout(url, parser) {
   }
 }
 
-async function testProxyTunnel(proxy, settings, { keepOpen = false } = {}) {
-  await applyPacConfig(proxy, settings, {
+async function testProxyTunnel(proxy, settings) {
+  // Route ALL traffic through the candidate proxy while testing. This never leaks
+  // the real IP (it is still a proxy, not DIRECT), but unlike the old
+  // "PROXY 127.0.0.1:1" block it does not break pages that are already loading.
+  const changed = await applyPacConfig(proxy, settings, {
     includeVerificationHosts: true,
-    allowTargetTraffic: keepOpen
+    allowTargetTraffic: true
   });
-  // Allow Chromium network service time to apply updated PAC before testing
-  await delay(150);
+  if (changed) {
+    // Give Chromium's network service time to pick up the new PAC.
+    await delay(PAC_SETTLE_MS);
+  }
 
+  try {
+    return await probeProxyOnce();
+  } catch (firstErr) {
+    if (firstErr.isAccountBandwidthExhausted) throw firstErr;
+    // One retry: a single slow/failed probe is usually a transient blip,
+    // not a dead proxy. Failing over on it is what caused random switches.
+    await delay(1000);
+    return await probeProxyOnce();
+  }
+}
+
+async function probeProxyOnce() {
   try {
     return await fetchIpWithTimeout(
       `https://api.ipify.org?format=json&t=${Date.now()}`,
@@ -187,7 +230,7 @@ async function testProxyTunnel(proxy, settings, { keepOpen = false } = {}) {
  * Guard any open protected tabs whenever enabled && signal !== "green".
  */
 async function guardOpenProtectedTabs(settings, runtimeState) {
-  if (!settings.enabled || runtimeState.signal === "green") return;
+  if (!settings.enabled || runtimeState.signal === "green" || !isFailClosedActive) return;
   try {
     const tabs = await chrome.tabs.query({});
     const guardPrefix = chrome.runtime.getURL("src/startup/guard.html");
@@ -536,6 +579,9 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   const { settings, runtimeState } = await getState();
   if (!settings.enabled || runtimeState.signal === "green") return;
+  // Only send tabs to the guard page when traffic is actually blocked. While a
+  // proxy is being (re)checked, pages still load through that proxy.
+  if (!isFailClosedActive && runtimeState.trafficBlocked === false) return;
 
   if (isUrlProtectedBySettings(targetUrl, settings)) {
     await chrome.tabs.update(tabId, {
@@ -635,7 +681,11 @@ chrome.webRequest.onHeadersReceived.addListener(
       const n = h.name ? h.name.toLowerCase() : "";
       return n === "x-webshare-reason" || n === "x-webshare-error-reason";
     });
-    const reason = errHeader && errHeader.value ? errHeader.value.toLowerCase() : "";
+    // Only react to errors that come from the Webshare proxy itself (it adds
+    // X-Webshare-* headers). A normal website answering 402 Payment Required
+    // (paywalls, APIs) must NOT be treated as "account out of bandwidth".
+    if (!errHeader) return;
+    const reason = errHeader.value ? errHeader.value.toLowerCase() : "";
     if (
       details.statusCode === 402 ||
       reason.includes("bandwidth") ||
@@ -658,6 +708,11 @@ chrome.webRequest.onHeadersReceived.addListener(
   ["responseHeaders"]
 );
 
+chrome.proxy.settings.onChange.addListener((details) => {
+  // Keep the de-duplication cache honest if proxy settings change from elsewhere.
+  lastAppliedPac = details?.value?.pacScript?.data ?? "";
+});
+
 chrome.proxy.onProxyError.addListener(async (details) => {
   // Ignore expected errors caused by fail-closed 127.0.0.1:1 or while verification is already running
   if (!details || !details.fatal || isFailClosedActive || verifyInFlight) return;
@@ -670,7 +725,7 @@ chrome.proxy.onProxyError.addListener(async (details) => {
 
   // Verify whether active proxy tunnel is genuinely broken before failing over
   try {
-    await testProxyTunnel(cachedActiveProxy, settings, { keepOpen: true });
+    await testProxyTunnel(cachedActiveProxy, settings);
     await applyPacConfig(cachedActiveProxy, settings, { allowTargetTraffic: true });
   } catch {
     markProxyFailed(cachedActiveProxy.key);

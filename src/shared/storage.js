@@ -30,7 +30,7 @@ export const DEFAULT_RUNTIME_STATE = {
   lastCheckAt: null,
   lastSwitchReason: null,
   ota: {
-    currentVersion: "1.0.5",
+    currentVersion: "1.0.6",
     latestVersion: null,
     releaseUrl: null,
     downloadUrl: null,
@@ -71,14 +71,29 @@ export async function saveManualProxies(manualProxies) {
   await chrome.storage.local.set({ manualProxies });
 }
 
-export async function saveSettings(partial) {
-  const { settings } = await getState();
-  const next = { ...settings, ...partial };
-  await chrome.storage.local.set({ settings: next });
-  return next;
+// Serialize read-modify-write updates so concurrent saves (e.g. passive latency
+// vs. verification) can never overwrite each other's fields.
+let writeChain = Promise.resolve();
+export function queueWrite(task) {
+  const run = writeChain.then(task, task);
+  writeChain = run.catch(() => {});
+  return run;
 }
 
-export async function saveRuntimeState(partial) {
+export function saveSettings(partial) {
+  return queueWrite(async () => {
+    const { settings } = await getState();
+    const next = { ...settings, ...partial };
+    await chrome.storage.local.set({ settings: next });
+    return next;
+  });
+}
+
+export function saveRuntimeState(partial) {
+  return queueWrite(() => saveRuntimeStateNow(partial));
+}
+
+async function saveRuntimeStateNow(partial) {
   const { runtimeState } = await getState();
   const next = {
     ...runtimeState,
