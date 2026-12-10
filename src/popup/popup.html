@@ -48,13 +48,18 @@
           <div class="k">All APIs</div>
           <div class="v" id="all-apis">—</div>
         </div>
+        <div style="grid-column: span 2;">
+          <div class="k">Proxy Speed (Live Latency &amp; Throughput)</div>
+          <div class="v" id="active-speed">—</div>
+        </div>
       </div>
       <div class="bar-bg"><div class="bar-fill" id="active-bw-bar" style="width:0%"></div></div>
       <div class="quick-actions">
-        <button class="btn sm" id="btn-sync">↻ Sync APIs</button>
-        <button class="btn sm" id="btn-verify">✓ Verify IP</button>
-        <button class="btn sm" id="btn-switch">⇄ Next Proxy</button>
-        <button class="btn sm" id="btn-hud-toggle">👁 HUD</button>
+        <button class="btn sm" id="btn-sync" title="Sync Webshare APIs">↻ Sync</button>
+        <button class="btn sm" id="btn-verify" title="Verify Proxy IP & Latency">✓ Verify</button>
+        <button class="btn sm" id="btn-speed" title="Run 250KB Download Speed Test">⚡ Speed</button>
+        <button class="btn sm" id="btn-switch" title="Switch Next Proxy">⇄ Next</button>
+        <button class="btn sm" id="btn-hud-toggle" title="Toggle HUD">👁 HUD</button>
       </div>
     </section>
 

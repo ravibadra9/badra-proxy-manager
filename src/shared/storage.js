@@ -23,11 +23,14 @@ export const DEFAULT_RUNTIME_STATE = {
   activeAccountId: null,
   activeProxy: null, // { key, host, port, username, password, countryCode, cityName, accountId, accountLabel, isManual }
   verifiedIp: null,
+  latencyMs: null,
+  speedMbps: null,
+  speedTestedAt: null,
   isVerifying: false,
   lastCheckAt: null,
   lastSwitchReason: null,
   ota: {
-    currentVersion: "1.0.3",
+    currentVersion: "1.0.4",
     latestVersion: null,
     releaseUrl: null,
     downloadUrl: null,

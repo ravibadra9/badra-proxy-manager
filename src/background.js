@@ -11,7 +11,7 @@ import {
   saveRuntimeState,
   saveSettings
 } from "./shared/storage.js";
-import { parseManualProxiesText } from "./shared/format.js";
+import { formatSpeedSummary, parseManualProxiesText } from "./shared/format.js";
 import { syncWebshareAccount } from "./shared/webshare.js";
 import {
   buildPacScript,
@@ -32,6 +32,8 @@ let lastProxyErrorCheckAt = 0;
 
 const failedProxyTimestamps = new Map();
 const authAttemptTracker = new Map();
+const passiveTimingStarts = new Map();
+let lastPassiveLatencySaveAt = 0;
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -100,6 +102,7 @@ async function updateBadge(signal, settings) {
 async function fetchIpWithTimeout(url, parser) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 8000);
+  const startedAt = performance.now();
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -112,7 +115,7 @@ async function fetchIpWithTimeout(url, parser) {
     if (!ip) {
       throw new Error("Empty IP response");
     }
-    return ip;
+    return { ip, latencyMs: Math.round(performance.now() - startedAt) };
   } finally {
     clearTimeout(timer);
   }
@@ -284,7 +287,7 @@ async function ensureBestProxyAndVerify({
       }
 
       try {
-        const verifiedIp = await testProxyTunnel(proxy, nextSettings);
+        const { ip: verifiedIp, latencyMs } = await testProxyTunnel(proxy, nextSettings);
         await applyPacConfig(proxy, nextSettings, {
           includeVerificationHosts: false,
           allowTargetTraffic: true
@@ -292,8 +295,10 @@ async function ensureBestProxyAndVerify({
         await delay(100);
         await saveRuntimeState({
           signal: "green",
-          signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName})`,
+          signalMessage: `Green Signal • ${proxy.countryCode} (${proxy.cityName}) • ${formatSpeedSummary(latencyMs, null)}`,
           verifiedIp,
+          latencyMs,
+          speedMbps: null,
           isVerifying: false,
           lastCheckAt: Date.now()
         });
@@ -367,6 +372,42 @@ async function syncAllAccounts({ verifyAfter = false, clearFailed = false } = {}
     return await syncInFlight;
   } finally {
     syncInFlight = null;
+  }
+}
+
+async function runDownloadSpeedTest() {
+  let state = await getState();
+  if (!state.settings.enabled) {
+    throw new Error("Turn extension ON first");
+  }
+  if (state.runtimeState.signal !== "green" || !state.runtimeState.activeProxy) {
+    state = await ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed: true });
+  }
+  if (state.runtimeState.signal !== "green") {
+    throw new Error("Proxy is not connected");
+  }
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+  const startedAt = performance.now();
+  try {
+    const res = await fetch(`https://speed.cloudflare.com/__down?bytes=250000&t=${Date.now()}`, {
+      signal: controller.signal,
+      cache: "no-store"
+    });
+    if (!res.ok) {
+      throw new Error(`Speed test HTTP ${res.status}`);
+    }
+    const buf = await res.arrayBuffer();
+    const elapsedSec = Math.max(0.05, (performance.now() - startedAt) / 1000);
+    const speedMbps = Number(((buf.byteLength * 8) / (elapsedSec * 1_000_000)).toFixed(2));
+    await saveRuntimeState({
+      speedMbps,
+      speedTestedAt: Date.now()
+    });
+    return getState();
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -452,6 +493,44 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
     });
   }
 });
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    if (details.type === "main_frame" || details.type === "xmlhttprequest") {
+      passiveTimingStarts.set(details.requestId, details.timeStamp || Date.now());
+      if (passiveTimingStarts.size > 200) {
+        const firstKey = passiveTimingStarts.keys().next().value;
+        passiveTimingStarts.delete(firstKey);
+      }
+    }
+  },
+  { urls: ["<all_urls>"] }
+);
+
+chrome.webRequest.onResponseStarted.addListener(
+  (details) => {
+    const startTs = passiveTimingStarts.get(details.requestId);
+    if (startTs === undefined) return;
+    passiveTimingStarts.delete(details.requestId);
+
+    if (isFailClosedActive || verifyInFlight || !cachedActiveProxy) return;
+    const now = Date.now();
+    if (now - lastPassiveLatencySaveAt < 5000) return;
+    const elapsed = Math.round((details.timeStamp || now) - startTs);
+    if (elapsed > 10 && elapsed < 15000) {
+      lastPassiveLatencySaveAt = now;
+      saveRuntimeState({ latencyMs: elapsed });
+    }
+  },
+  { urls: ["<all_urls>"] }
+);
+
+chrome.webRequest.onErrorOccurred.addListener(
+  (details) => {
+    passiveTimingStarts.delete(details.requestId);
+  },
+  { urls: ["<all_urls>"] }
+);
 
 chrome.webRequest.onAuthRequired.addListener(
   (details, callback) => {
@@ -706,6 +785,12 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           verifyTunnel: true,
           clearFailed: Boolean(message.clearFailed)
         });
+        sendResponse({ ok: true, state: updatedState });
+        break;
+      }
+
+      case "RUN_SPEED_TEST": {
+        const updatedState = await runDownloadSpeedTest();
         sendResponse({ ok: true, state: updatedState });
         break;
       }

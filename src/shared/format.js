@@ -30,6 +30,25 @@ export function maskApiKey(key) {
   return `${key.slice(0, 5)}...${key.slice(-4)}`;
 }
 
+export function getSpeedRating(latencyMs) {
+  if (latencyMs === null || latencyMs === undefined) return "—";
+  const ms = Number(latencyMs);
+  if (ms <= 600) return "Fast";
+  if (ms <= 1500) return "Good";
+  return "Slow";
+}
+
+export function formatSpeedSummary(latencyMs, speedMbps) {
+  const parts = [];
+  if (typeof latencyMs === "number" && Number.isFinite(latencyMs)) {
+    parts.push(`${Math.round(latencyMs)} ms (${getSpeedRating(latencyMs)})`);
+  }
+  if (typeof speedMbps === "number" && Number.isFinite(speedMbps)) {
+    parts.push(`${speedMbps.toFixed(2)} Mbps`);
+  }
+  return parts.length > 0 ? parts.join(" • ") : "—";
+}
+
 /**
  * Normalize user-entered URL or hostname into a clean domain pattern.
  */

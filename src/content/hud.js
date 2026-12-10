@@ -13,6 +13,18 @@
     return `${Math.round(n)} B`;
   }
 
+  function fmtSpeed(latencyMs, speedMbps) {
+    const parts = [];
+    if (typeof latencyMs === "number" && Number.isFinite(latencyMs)) {
+      const rating = latencyMs <= 600 ? "Fast" : latencyMs <= 1500 ? "Good" : "Slow";
+      parts.push(`${Math.round(latencyMs)}ms (${rating})`);
+    }
+    if (typeof speedMbps === "number" && Number.isFinite(speedMbps)) {
+      parts.push(`${speedMbps.toFixed(1)} Mbps`);
+    }
+    return parts.length > 0 ? parts.join(" • ") : "—";
+  }
+
   function isExhausted(acc, thresholdPct) {
     if (!acc) return true;
     if (acc.throttled || acc.paused || acc.status === "exhausted") return true;
@@ -211,6 +223,10 @@
         <span class="val mono" id="hud-proxy">—</span>
       </div>
       <div class="row">
+        <span class="label">Speed</span>
+        <span class="val" id="hud-speed">—</span>
+      </div>
+      <div class="row">
         <span class="label">Account BW</span>
         <span class="val" id="hud-acc-bw">—</span>
       </div>
@@ -287,6 +303,7 @@
     const brandEl = shadow.getElementById("hud-brand");
     const locEl = shadow.getElementById("hud-location");
     const proxyEl = shadow.getElementById("hud-proxy");
+    const speedEl = shadow.getElementById("hud-speed");
     const accBwEl = shadow.getElementById("hud-acc-bw");
     const barEl = shadow.getElementById("hud-bar");
     const apisEl = shadow.getElementById("hud-apis");
@@ -315,9 +332,11 @@
     if (proxy) {
       locEl.textContent = `${proxy.countryCode} • ${proxy.cityName || "Unknown"}`;
       proxyEl.textContent = `${proxy.host}:${proxy.port}`;
+      speedEl.textContent = fmtSpeed(runtime.latencyMs, runtime.speedMbps);
     } else {
       locEl.textContent = settings.preferredCountry || "US";
       proxyEl.textContent = runtime.signalMessage || "No active proxy";
+      speedEl.textContent = settings.enabled === false ? "Direct (OFF)" : "—";
     }
 
     const activeAcc = accounts.find((a) => a.id === runtime.activeAccountId);

@@ -5,6 +5,7 @@ import {
 import {
   formatBytes,
   formatPercent,
+  formatSpeedSummary,
   maskApiKey
 } from "../shared/format.js";
 
@@ -211,7 +212,10 @@ function render(state) {
   }
 
   document.getElementById("all-apis").textContent = `${summary.activeApis}/${summary.totalAccounts} Active (${formatBytes(summary.totalRemainingBytes)} left)`;
-  document.getElementById("btn-hud-toggle").textContent = settings.hudVisible ? "👁 Hide HUD" : "👁 Show HUD";
+  document.getElementById("active-speed").textContent = isEnabled
+    ? formatSpeedSummary(runtimeState.latencyMs, runtimeState.speedMbps)
+    : "Direct (OFF)";
+  document.getElementById("btn-hud-toggle").textContent = settings.hudVisible ? "👁 Hide" : "👁 Show";
 
   // OTA banner
   const ota = runtimeState.ota || {};
@@ -273,9 +277,23 @@ document.getElementById("btn-sync").addEventListener("click", async (e) => {
 
 document.getElementById("btn-verify").addEventListener("click", async (e) => {
   e.target.disabled = true;
-  const res = await sendMsg({ type: "VERIFY_ACTIVE_PROXY" });
+  const res = await sendMsg({ type: "VERIFY_ACTIVE_PROXY", clearFailed: true });
   e.target.disabled = false;
   if (res.state) render(res.state);
+});
+
+document.getElementById("btn-speed").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  const prev = e.target.textContent;
+  e.target.textContent = "...";
+  const res = await sendMsg({ type: "RUN_SPEED_TEST" });
+  e.target.disabled = false;
+  e.target.textContent = prev;
+  if (res.state) {
+    render(res.state);
+  } else if (res.error) {
+    document.getElementById("active-speed").textContent = `Error: ${res.error}`;
+  }
 });
 
 document.getElementById("btn-switch").addEventListener("click", async (e) => {
