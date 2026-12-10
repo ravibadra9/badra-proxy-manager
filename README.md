@@ -5,7 +5,7 @@ Smart Chrome (Manifest V3) extension for managing multiple Webshare proxy accoun
 - **Multi-Account Webshare API Sync:** Paste as many Webshare API keys as you want (plus optional manual `IP:PORT:USER:PASS` fallback).
 - **Sticky Country & Location Selection:** Defaults to **US** (changeable anytime) and keeps the same proxy & city pinned until it fails or hits bandwidth limit.
 - **Automatic Bandwidth & Error Failover:** Polls account usage (`stats/aggregate` + `subscription/plan`) and automatically switches to the next account when bandwidth reaches threshold (default 98%) or on proxy errors.
-- **Website-Scoped or Global Routing:** Defaults to **Selected Websites Only** (`muse.ai` and `studio.youtube.com`) so all other traffic stays on direct internet without wasting proxy bandwidth — switchable to **All Browser Traffic** anytime.
+- **Global Fail-Closed Proxy Routing:** When ON, verifies proxy health first and routes all websites through the active proxy; turn OFF anytime for direct internet.
 - **Transparent Floating HUD:** Translucent glass overlay displaying active signal, country/city, proxy IP:port, active account bandwidth, total APIs used/remaining, scope, and a **Hide** button (`Alt+Shift+H` to toggle).
 - **Startup Green Signal Gate:** Immediately verifies proxy connectivity when the browser opens and shows a Green Signal confirmation screen.
 - **GitHub OTA Release Checker:** Automatically checks GitHub Releases (`ravibadra9/badra-proxy-manager`) for new versions and surfaces update notifications + `.zip` download directly inside the popup and HUD.

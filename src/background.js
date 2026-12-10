@@ -566,8 +566,6 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           patch.preferredCountry !== undefined ||
           patch.preferredCity !== undefined ||
           patch.pinnedProxyKey !== undefined ||
-          patch.scopeMode !== undefined ||
-          patch.targetDomains !== undefined ||
           patch.switchThresholdPct !== undefined;
 
         const updatedState = needsProxyRefresh

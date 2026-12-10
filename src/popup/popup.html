@@ -60,7 +60,7 @@
 
     <nav class="tabs">
       <button class="tab active" data-tab="accounts">APIs & Proxies</button>
-      <button class="tab" data-tab="routing">Location & Sites</button>
+      <button class="tab" data-tab="routing">Location & Settings</button>
       <button class="tab" data-tab="hud">HUD & OTA</button>
     </nav>
 
@@ -105,21 +105,11 @@
         </div>
 
         <div class="box stack">
-          <label class="field-lbl">Proxy Routing Scope</label>
-          <div class="seg-group">
-            <button class="seg" id="scope-websites" data-scope="websites">Selected Websites Only</button>
-            <button class="seg" id="scope-all" data-scope="all">All Browser Traffic</button>
+          <div class="row-between">
+            <span class="field-lbl">Proxy Routing Mode</span>
+            <span class="badge active">Global (All Websites)</span>
           </div>
-
-          <div id="domains-section">
-            <label class="field-lbl" style="margin-bottom:4px;">Protected &amp; Custom Websites (Only open when proxy is working)</label>
-            <div class="domain-input-row">
-              <input type="text" id="inp-domain" placeholder="Add custom site e.g. openai.com or *.site.com" />
-              <button class="btn primary" id="btn-add-domain">+ Add</button>
-            </div>
-            <div class="chips" id="domains-chips"></div>
-            <div class="hint">When ON: first checks proxy health; only if working do listed sites open via proxy. Other sites stay on normal internet.</div>
-          </div>
+          <div class="hint">When ON, proxy health is verified first and all websites route through the active proxy. Turn OFF anytime for normal internet.</div>
         </div>
       </section>
 

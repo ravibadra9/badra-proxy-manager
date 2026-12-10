@@ -1,5 +1,5 @@
 /**
- * Sticky proxy selection, domain matching, and fail-closed Chrome PAC script generator.
+ * Sticky proxy selection, global URL protection check, and fail-closed Chrome PAC script generator.
  */
 
 import { buildProxyKey, isAccountExhausted } from "./storage.js";
@@ -136,7 +136,7 @@ export function isSystemBypassHost(hostname) {
 }
 
 /**
- * Check if a hostname matches the configured targetDomains (or all non-bypass sites in "all" mode).
+ * Check if a URL is subject to proxy protection (all http/https traffic except system bypass hosts).
  */
 export function isUrlProtectedBySettings(url, settings) {
   if (!settings || settings.enabled === false) return false;
@@ -149,26 +149,13 @@ export function isUrlProtectedBySettings(url, settings) {
     return false;
   }
 
-  if (isSystemBypassHost(host)) return false;
-  if (settings.scopeMode === "all") return true;
-
-  const domains = Array.isArray(settings.targetDomains) ? settings.targetDomains : [];
-  return domains.some((raw) => {
-    const d = String(raw || "").trim().toLowerCase();
-    if (!d) return false;
-    if (d.includes("*")) {
-      const re = new RegExp(`^${d.replace(/\./g, "\\.").replace(/\*/g, ".*")}$`);
-      return re.test(host);
-    }
-    const base = d.startsWith("www.") ? d.slice(4) : d;
-    return host === d || host === base || host.endsWith(`.${base}`);
-  });
+  return !isSystemBypassHost(host);
 }
 
 /**
- * Build a Chrome PAC script that routes either all traffic or only targetDomains through proxy.
- * When allowTargetTraffic is false while enabled=true, protected traffic fails closed (127.0.0.1:1)
- * so target sites never leak over the user's real IP before proxy verification passes.
+ * Build a Chrome PAC script that routes all non-system traffic through the active proxy.
+ * When allowTargetTraffic is false while enabled=true, traffic fails closed (127.0.0.1:1)
+ * so real IP never leaks before proxy verification passes.
  */
 export function buildPacScript({
   proxy,
@@ -194,22 +181,6 @@ export function buildPacScript({
     (h) => `host === "${h}" || dnsDomainIs(host, ".${h}")`
   ).join(" || ");
 
-  const domains = (settings.targetDomains || [])
-    .map((d) => String(d || "").trim().toLowerCase())
-    .filter(Boolean);
-
-  const domainMatcherBody = domains
-    .map((d) => {
-      if (d.includes("*")) {
-        return `if (shExpMatch(host, ${JSON.stringify(d)})) return true;`;
-      }
-      const base = d.startsWith("www.") ? d.slice(4) : d;
-      return `if (host === ${JSON.stringify(d)} || host === ${JSON.stringify(base)} || dnsDomainIs(host, ${JSON.stringify("." + base)})) return true;`;
-    })
-    .join("\n    ");
-
-  const isWebsiteOnly = settings.scopeMode === "websites";
-
   return `
 function FindProxyForURL(url, host) {
   host = (host || "").toLowerCase();
@@ -221,19 +192,7 @@ function FindProxyForURL(url, host) {
       ? `if (host === "api.ipify.org") { return "${verifyDirective}"; }`
       : ""
   }
-  ${
-    isWebsiteOnly
-      ? `
-  function matchesTarget(host) {
-    ${domainMatcherBody || "return false;"}
-    return false;
-  }
-  if (matchesTarget(host)) {
-    return "${activeDirective}";
-  }
-  return "DIRECT";`
-      : `return "${activeDirective}";`
-  }
+  return "${activeDirective}";
 }
 `.trim();
 }

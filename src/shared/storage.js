@@ -8,8 +8,6 @@ export const DEFAULT_SETTINGS = {
   preferredCity: "",
   pinnedProxyKey: "",
   switchThresholdPct: 98,
-  scopeMode: "websites", // "websites" | "all"
-  targetDomains: ["muse.ai", "studio.youtube.com"],
   hudVisible: true,
   hudCollapsed: false,
   hudOpacity: 0.78,
@@ -29,7 +27,7 @@ export const DEFAULT_RUNTIME_STATE = {
   lastCheckAt: null,
   lastSwitchReason: null,
   ota: {
-    currentVersion: "1.0.1",
+    currentVersion: "1.0.2",
     latestVersion: null,
     releaseUrl: null,
     downloadUrl: null,

@@ -225,8 +225,8 @@
         <span class="val" id="hud-total-bw">—</span>
       </div>
       <div class="row">
-        <span class="label">Scope</span>
-        <span class="pill" id="hud-scope">—</span>
+        <span class="label">Mode</span>
+        <span class="pill" id="hud-scope">Global</span>
       </div>
       <a class="ota-banner" id="hud-ota" target="_blank" rel="noopener noreferrer" style="display:none;">
         <span id="hud-ota-text">Update Available</span>
@@ -356,12 +356,7 @@
       ? `${fmtBytes(totalUsed)} / ${fmtBytes(totalLimit)}`
       : `${fmtBytes(totalUsed)}`;
 
-    if (settings.scopeMode === "all") {
-      scopeEl.textContent = "All Websites";
-    } else {
-      const domains = Array.isArray(settings.targetDomains) ? settings.targetDomains : [];
-      scopeEl.textContent = domains.length > 0 ? domains.join(", ") : "No sites";
-    }
+    scopeEl.textContent = settings.enabled === false ? "Direct (OFF)" : "Global (All Sites)";
 
     if (runtime.ota && runtime.ota.updateAvailable && runtime.ota.latestVersion) {
       otaEl.style.display = "flex";

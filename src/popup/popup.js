@@ -5,8 +5,7 @@ import {
 import {
   formatBytes,
   formatPercent,
-  maskApiKey,
-  normalizeDomainInput
+  maskApiKey
 } from "../shared/format.js";
 
 function sendMsg(payload) {
@@ -175,28 +174,6 @@ function renderManualProxies(state) {
   }
 }
 
-function renderDomains(state) {
-  const { settings } = state;
-  document.getElementById("scope-websites").classList.toggle("active", settings.scopeMode === "websites");
-  document.getElementById("scope-all").classList.toggle("active", settings.scopeMode === "all");
-  document.getElementById("domains-section").style.display =
-    settings.scopeMode === "websites" ? "block" : "none";
-
-  const chips = document.getElementById("domains-chips");
-  chips.innerHTML = "";
-  for (const d of settings.targetDomains || []) {
-    const chip = document.createElement("span");
-    chip.className = "chip";
-    chip.innerHTML = `<span>${d}</span><button title="Remove">×</button>`;
-    chip.querySelector("button").addEventListener("click", async () => {
-      const next = (settings.targetDomains || []).filter((x) => x !== d);
-      const res = await sendMsg({ type: "UPDATE_SETTINGS", settings: { targetDomains: next } });
-      if (res.state) render(res.state);
-    });
-    chips.appendChild(chip);
-  }
-}
-
 function render(state) {
   currentState = state;
   const { accounts, settings, runtimeState } = state;
@@ -279,7 +256,6 @@ function render(state) {
   renderCountryAndCitySelectors(state);
   renderAccounts(state);
   renderManualProxies(state);
-  renderDomains(state);
 }
 
 // Event bindings
@@ -368,38 +344,6 @@ document.getElementById("chk-startup-gate").addEventListener("change", async (e)
     settings: { startupGateEnabled: e.target.checked }
   });
   if (res.state) render(res.state);
-});
-
-document.querySelectorAll(".seg").forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const res = await sendMsg({
-      type: "UPDATE_SETTINGS",
-      settings: { scopeMode: btn.dataset.scope }
-    });
-    if (res.state) render(res.state);
-  });
-});
-
-document.getElementById("btn-add-domain").addEventListener("click", async () => {
-  const inp = document.getElementById("inp-domain");
-  const dom = normalizeDomainInput(inp.value);
-  if (!dom || !currentState) return;
-  const existing = currentState.settings.targetDomains || [];
-  if (!existing.includes(dom)) {
-    const res = await sendMsg({
-      type: "UPDATE_SETTINGS",
-      settings: { targetDomains: [...existing, dom] }
-    });
-    if (res.state) render(res.state);
-  }
-  inp.value = "";
-});
-
-document.getElementById("inp-domain").addEventListener("keydown", (e) => {
-  if (e.key === "Enter") {
-    e.preventDefault();
-    document.getElementById("btn-add-domain").click();
-  }
 });
 
 document.getElementById("chk-hud-visible").addEventListener("change", async (e) => {
