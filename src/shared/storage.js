@@ -14,7 +14,9 @@ export const DEFAULT_SETTINGS = {
   hudPosition: { corner: "bottom-right", x: null, y: null },
   startupGateEnabled: true,
   githubRepo: "ravibadra9/badra-proxy-manager",
-  pollIntervalMinutes: 1
+  pollIntervalMinutes: 5,
+  boostScope: "country", // "country" | "city" — where Boost Speed may look for a faster proxy
+  autoInstallUpdates: true
 };
 
 export const DEFAULT_RUNTIME_STATE = {
@@ -30,7 +32,7 @@ export const DEFAULT_RUNTIME_STATE = {
   lastCheckAt: null,
   lastSwitchReason: null,
   ota: {
-    currentVersion: "1.0.8",
+    currentVersion: "1.0.9",
     latestVersion: null,
     releaseUrl: null,
     downloadUrl: null,
@@ -63,8 +65,22 @@ export async function getState() {
   };
 }
 
+// Tiny per-account summary for the HUD, so every open tab does not have to load
+// (and re-parse) the full account list with all proxies and passwords.
+export function buildAccountBrief(accounts) {
+  return accounts.map((a) => ({
+    id: a.id,
+    label: a.label,
+    status: a.status,
+    throttled: Boolean(a.throttled),
+    paused: Boolean(a.paused),
+    bandwidthLimitBytes: Number(a.bandwidthLimitBytes) || 0,
+    bandwidthUsedBytes: Number(a.bandwidthUsedBytes) || 0
+  }));
+}
+
 export async function saveAccounts(accounts) {
-  await chrome.storage.local.set({ accounts });
+  await chrome.storage.local.set({ accounts, accountBrief: buildAccountBrief(accounts) });
 }
 
 export async function saveManualProxies(manualProxies) {
@@ -78,6 +94,57 @@ export function queueWrite(task) {
   const run = writeChain.then(task, task);
   writeChain = run.catch(() => {});
   return run;
+}
+
+/** Queued read-modify-write of the accounts list (never loses concurrent changes). */
+export function updateAccounts(mutator) {
+  return queueWrite(async () => {
+    const { accounts } = await getState();
+    const next = await mutator(accounts);
+    await saveAccounts(next);
+    return next;
+  });
+}
+
+const SYNC_FIELDS = [
+  "planId",
+  "proxyType",
+  "status",
+  "throttled",
+  "paused",
+  "bandwidthLimitBytes",
+  "bandwidthUsedBytes",
+  "requestsTotal",
+  "proxies",
+  "lastError",
+  "lastSyncAt",
+  "lastFullSyncAt",
+  "syncWarning",
+  "syncing"
+];
+
+/**
+ * Write sync results back by account id. Only the fields a sync produces are
+ * replaced, accounts removed or added meanwhile are left alone, and a live
+ * "402 exhausted" cool-down set meanwhile still wins.
+ */
+export function mergeSyncedAccounts(results) {
+  const byId = new Map(results.map((r) => [r.id, r]));
+  return updateAccounts((current) =>
+    current.map((acc) => {
+      const synced = byId.get(acc.id);
+      if (!synced) return acc;
+      const merged = { ...acc };
+      for (const f of SYNC_FIELDS) {
+        if (f in synced) merged[f] = synced[f];
+      }
+      if (Number(acc.exhaustedUntil) > Date.now() && merged.status !== "error") {
+        merged.status = "exhausted";
+        merged.throttled = true;
+      }
+      return merged;
+    })
+  );
 }
 
 export function saveSettings(partial) {

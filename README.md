@@ -16,6 +16,12 @@ Smart Chrome (Manifest V3) extension for managing multiple Webshare proxy accoun
 3. Click **Load unpacked** and select this folder
 4. Open **Badra Proxy Manager**, paste your Webshare API key(s), and click **+ Add & Sync API Keys**.
 
+## Speed, Auto-Save & Boost (v1.0.9)
+- **🚀 Boost Speed:** tests all your **USA** proxies side by side (3 samples each) and moves to the fastest one. It only changes IP when the gain is real (≥10% and ≥40 ms).
+- **Auto-save API keys:** paste a Webshare key and it is saved instantly (no button needed) and re-checked in the background. Keys are kept in browser storage, in Chrome sync, and in a private backup cookie, so they come back automatically after a reinstall or wipe. **📋 Copy keys** / **⬇ Save keys file** give you your own copy.
+- **Faster:** the proxy is verified before Webshare is contacted at startup, accounts sync in parallel and only lightly every 5 minutes, and the extension no longer wakes up for every image/script on every page.
+- **Hands-free updates:** after the one-time folder permission, new versions install by themselves (turn off in *HUD & OTA*).
+
 ## One-Click Updates (v1.0.7+)
 1. When a new release is out, the popup and HUD show **New version vX.Y.Z available — Update Now**.
 2. Click **Update Now**. The updater tab downloads the release from GitHub, verifies it, writes it into the extension folder and restarts the extension.

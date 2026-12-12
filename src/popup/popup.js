@@ -118,8 +118,8 @@ function renderAccounts(state) {
     card.querySelector(".acc-label").textContent = acc.label;
     card.querySelector(".acc-key").textContent = maskApiKey(acc.apiKey);
     const badge = card.querySelector(".acc-badge");
-    badge.className = `badge ${acc.status}`;
-    badge.textContent = acc.status;
+    badge.className = `badge ${acc.syncing ? "connecting" : acc.status}`;
+    badge.textContent = acc.syncing ? "syncing…" : acc.status;
     card.querySelector(".acc-usage").textContent = `Used: ${formatBytes(acc.bandwidthUsedBytes)} / ${acc.bandwidthLimitBytes > 0 ? formatBytes(acc.bandwidthLimitBytes) : "∞"} (${pct.toFixed(1)}%)`;
     card.querySelector(".acc-count").textContent = `${matchingProxies.length} ${settings.preferredCountry} / ${(acc.proxies || []).length} total`;
     card.querySelector(".btn.danger").dataset.removeAcc = acc.id;
@@ -254,6 +254,9 @@ function render(state) {
   }
 
   renderNavErrors(runtimeState.navErrors);
+  renderBoost(runtimeState.boost);
+  document.getElementById("sel-boost-scope").value = settings.boostScope || "country";
+  document.getElementById("chk-auto-update").checked = settings.autoInstallUpdates !== false;
 
   renderCountryAndCitySelectors(state);
   renderAccounts(state);
@@ -400,11 +403,13 @@ document.getElementById("btn-check-ota").addEventListener("click", async (e) => 
     type: "UPDATE_SETTINGS",
     settings: { githubRepo: document.getElementById("inp-github-repo").value.trim() }
   });
-  await sendMsg({ type: "CHECK_OTA" });
+  const check = await sendMsg({ type: "CHECK_OTA", manual: true });
   const res = await sendMsg({ type: "GET_FULL_STATE" });
   e.target.disabled = false;
-  e.target.textContent = "Check GitHub Release Now";
+  e.target.textContent = "Check & Update Now";
   if (res.state) render(res.state);
+  // A newer version exists: go straight to the one-click update.
+  if (check.ota && check.ota.updateAvailable) openUpdater();
 });
 
 function renderNavErrors(list) {
@@ -448,14 +453,150 @@ document.getElementById("update-done-close").addEventListener("click", async () 
   renderUpdateDone();
 });
 
+// ---------- API key auto-save ----------
+const KEY_TOKEN_RE = /\b[A-Za-z0-9]{40}\b/g;
+const keysInput = document.getElementById("api-keys-input");
+const autosaveStatus = document.getElementById("autosave-status");
+let autosaveTimer = null;
+let autosaveBusy = false;
+
+async function autosaveKeys() {
+  if (autosaveBusy) return;
+  const text = keysInput.value;
+  const tokens = text.match(KEY_TOKEN_RE) || [];
+  if (tokens.length === 0) return;
+  autosaveBusy = true;
+  const res = await sendMsg({ type: "ADD_API_KEYS", text: tokens.join("\n") });
+  autosaveBusy = false;
+  if (res.ok) {
+    // Remove only what was saved; keep anything the user is still typing.
+    keysInput.value = tokens.reduce((t, k) => t.replace(k, ""), keysInput.value).replace(/^\s+|\s+$/g, "");
+    const n = res.added || 0;
+    const dup = res.duplicates || 0;
+    autosaveStatus.textContent = n > 0
+      ? `✅ ${n} key${n > 1 ? "s" : ""} saved — syncing proxies in the background.`
+      : `ℹ️ Already saved (${dup} duplicate${dup === 1 ? "" : "s"}).`;
+    if (res.state) render(res.state);
+  } else {
+    autosaveStatus.textContent = `⚠ Could not save: ${res.error || "unknown error"}`;
+  }
+}
+
+// A real Webshare key is exactly 40 letters/digits. Saving only complete keys
+// (after a short pause or on paste) means half-typed text is never saved.
+keysInput.addEventListener("input", () => {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveKeys, 500);
+});
+keysInput.addEventListener("paste", () => {
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(autosaveKeys, 60);
+});
+
+async function allSavedKeys() {
+  const res = await sendMsg({ type: "GET_FULL_STATE" });
+  return (res.state?.accounts || []).map((a) => a.apiKey).filter(Boolean);
+}
+
+document.getElementById("btn-copy-keys").addEventListener("click", async (e) => {
+  const keys = await allSavedKeys();
+  if (keys.length === 0) {
+    autosaveStatus.textContent = "No saved keys yet.";
+    return;
+  }
+  try {
+    await navigator.clipboard.writeText(keys.join("\n"));
+    autosaveStatus.textContent = `📋 Copied ${keys.length} key${keys.length > 1 ? "s" : ""}. Paste them anywhere to restore.`;
+  } catch {
+    autosaveStatus.textContent = "Copy was blocked by the browser; use “Save keys file” instead.";
+  }
+});
+
+document.getElementById("btn-export-keys").addEventListener("click", async () => {
+  const keys = await allSavedKeys();
+  if (keys.length === 0) {
+    autosaveStatus.textContent = "No saved keys yet.";
+    return;
+  }
+  const blob = new Blob([keys.join("\n") + "\n"], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "badra-api-keys.txt";
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+  autosaveStatus.textContent = "⬇ Saved badra-api-keys.txt — keep it private, it contains your keys.";
+});
+
+// ---------- Boost Speed ----------
+function renderBoost(boost) {
+  const box = document.getElementById("boost-result");
+  const btn = document.getElementById("btn-boost");
+  if (!boost) {
+    box.style.display = "none";
+    return;
+  }
+  box.style.display = "block";
+  box.textContent = "";
+  if (boost.running) {
+    btn.disabled = true;
+    btn.textContent = `🚀 ${boost.done || 0}/${boost.total || "…"}`;
+    box.textContent = "Testing your USA proxies…";
+    return;
+  }
+  btn.disabled = false;
+  btn.textContent = "🚀 Boost";
+  if (boost.error) {
+    box.textContent = `Boost failed: ${boost.error}`;
+    return;
+  }
+  const head = document.createElement("div");
+  head.textContent = `${boost.switched ? "🚀" : "✓"} ${boost.note || ""}`;
+  box.appendChild(head);
+  if (Array.isArray(boost.top) && boost.top.length > 0) {
+    const top = document.createElement("div");
+    top.className = "top";
+    top.textContent = `Tested ${boost.tested}, answered ${boost.answered}. Fastest: ` +
+      boost.top.map((t) => `${t.city} ${t.ms}ms${t.active ? "*" : ""}`).join(" · ");
+    box.appendChild(top);
+  }
+}
+
+document.getElementById("btn-boost").addEventListener("click", async (e) => {
+  e.target.disabled = true;
+  e.target.textContent = "🚀 Testing…";
+  const res = await sendMsg({ type: "BOOST_SPEED" });
+  if (!res.ok) {
+    const box = document.getElementById("boost-result");
+    box.style.display = "block";
+    box.textContent = `Boost failed: ${res.error || "unknown error"}`;
+  }
+  e.target.disabled = false;
+  e.target.textContent = "🚀 Boost";
+  const full = await sendMsg({ type: "GET_FULL_STATE" });
+  if (full.state) render(full.state);
+});
+
+document.getElementById("sel-boost-scope").addEventListener("change", (e) => {
+  sendMsg({ type: "UPDATE_SETTINGS", settings: { boostScope: e.target.value } });
+});
+document.getElementById("chk-auto-update").addEventListener("change", (e) => {
+  sendMsg({ type: "UPDATE_SETTINGS", settings: { autoInstallUpdates: e.target.checked } });
+});
+
 // Initial load & live storage subscription
 sendMsg({ type: "GET_FULL_STATE" }).then((res) => {
   if (res.state) render(res.state);
 });
 
-chrome.storage.onChanged.addListener((_changes, area) => {
+// Re-render at most ~6 times a second even if storage changes in bursts.
+let refreshTimer = null;
+chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
-  sendMsg({ type: "GET_FULL_STATE" }).then((res) => {
-    if (res.state) render(res.state);
-  });
+  if (!(changes.accounts || changes.settings || changes.runtimeState || changes.manualProxies || changes.lastUpdate)) return;
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    sendMsg({ type: "GET_FULL_STATE" }).then((res) => {
+      if (res.state) render(res.state);
+    });
+  }, 150);
 });

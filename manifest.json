@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Badra Proxy Manager",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "description": "Smart Webshare multi-account proxy manager with sticky location, auto bandwidth failover, global proxy protection, transparent HUD, and GitHub OTA update checks.",
   "icons": {
     "16": "icons/icon16.png",
@@ -14,7 +14,8 @@
     "webRequestAuthProvider",
     "storage",
     "alarms",
-    "tabs"
+    "tabs",
+    "cookies"
   ],
   "host_permissions": [
     "<all_urls>"

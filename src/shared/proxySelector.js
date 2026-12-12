@@ -29,7 +29,7 @@ function isCityMatch(proxyCity, preferredCity) {
   return (proxyCity || "").toLowerCase() === preferredCity.toLowerCase();
 }
 
-function toSelectedProxy(account, proxy) {
+export function toSelectedProxy(account, proxy) {
   return {
     key: buildProxyKey(account.id, proxy.host, proxy.port),
     host: proxy.host,
@@ -94,6 +94,19 @@ export function selectBestProxy({
         ) {
           return { proxy: toSelectedProxy(acc, p), reason: "sticky-pinned" };
         }
+      }
+    }
+  }
+
+  // 1b. A pinned manual proxy (e.g. chosen by Boost Speed) stays pinned too.
+  if (pinnedKey.startsWith("manual:")) {
+    for (const mp of manualProxies) {
+      const key = buildProxyKey("manual", mp.host, mp.port);
+      if (key === pinnedKey && !failedProxyKeys.has(key)) {
+        return {
+          proxy: toSelectedProxy({ id: "manual", label: "Manual Proxy" }, mp),
+          reason: "sticky-pinned-manual"
+        };
       }
     }
   }
@@ -167,7 +180,8 @@ export function buildPacScript({
   proxy,
   settings,
   includeVerificationHosts = false,
-  allowTargetTraffic = true
+  allowTargetTraffic = true,
+  probeProxies = []
 }) {
   if (!settings.enabled) {
     return `function FindProxyForURL(url, host) { return "DIRECT"; }`;
@@ -187,6 +201,24 @@ export function buildPacScript({
       ? `PROXY ${proxy.host}:${proxy.port}`
       : null;
 
+  // Boost Speed: plain-HTTP requests to the probe hosts that carry
+  // "?__badra_probe=<n>" are sent through candidate proxy n, so several proxies
+  // can be timed side by side without touching how normal pages are routed.
+  const probeTable =
+    allowTargetTraffic && proxy && probeProxies.length > 0
+      ? probeProxies
+          .map((p, i) => `"${i}": "PROXY ${p.host}:${p.port}"`)
+          .join(", ")
+      : "";
+  const probeRule = probeTable
+    ? `
+  if (url.indexOf("__badra_probe=") !== -1 && (host === "api.ipify.org")) {
+    var PROBES = { ${probeTable} };
+    var pm = /__badra_probe=(\\d+)/.exec(url);
+    if (pm && PROBES[pm[1]]) { return PROBES[pm[1]]; }
+  }`
+    : "";
+
   const bypassChecks = SYSTEM_BYPASS_HOSTS.map(
     (h) => `host === "${h}" || dnsDomainIs(host, ".${h}")`
   ).join(" || ");
@@ -200,6 +232,7 @@ function FindProxyForURL(url, host) {
   if (${PRIVATE_IPV4_RE.toString()}.test(host)) {
     return "DIRECT";
   }
+  ${probeRule}
   ${
     verifyDirective
       ? `if (host === "api.ipify.org" || host === "ipv4.icanhazip.com" || host === "speed.cloudflare.com") { return "${verifyDirective}"; }`

@@ -280,7 +280,13 @@
   function render(data) {
     const settings = data.settings || {};
     const runtime = data.runtimeState || {};
-    const accounts = Array.isArray(data.accounts) ? data.accounts : [];
+    // accountBrief is a tiny per-account summary written by the extension, so
+    // every tab no longer loads the full proxy list (with passwords) on each change.
+    const accounts = Array.isArray(data.accountBrief)
+      ? data.accountBrief
+      : Array.isArray(data.accounts)
+        ? data.accounts
+        : [];
 
     if (settings.hudVisible === false) {
       hostEl.style.display = "none";
@@ -456,14 +462,24 @@
   });
 
   // Initial load + reactive storage updates
-  chrome.storage.local.get(["accounts", "settings", "runtimeState"], (res) => {
+  const HUD_KEYS = ["accountBrief", "settings", "runtimeState"];
+  chrome.storage.local.get(HUD_KEYS, (res) => {
+    if (res && !res.accountBrief) {
+      // First run after an update: the extension writes the summary shortly.
+      chrome.storage.local.get(["accounts"], (more) => render({ ...res, ...more }));
+      return;
+    }
     render(res || {});
   });
 
-  chrome.storage.onChanged.addListener((_changes, areaName) => {
+  let hudTimer = null;
+  chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== "local") return;
-    chrome.storage.local.get(["accounts", "settings", "runtimeState"], (res) => {
-      render(res || {});
-    });
+    if (!(changes.accountBrief || changes.settings || changes.runtimeState)) return;
+    // Coalesce bursts of changes into one redraw.
+    clearTimeout(hudTimer);
+    hudTimer = setTimeout(() => {
+      chrome.storage.local.get(HUD_KEYS, (res) => render(res || {}));
+    }, 120);
   });
 })();

@@ -59,10 +59,12 @@
         </div>
       </div>
       <div class="bar-bg"><div class="bar-fill" id="active-bw-bar" style="width:0%"></div></div>
+      <div id="boost-result" class="hint boost-result" style="display:none;"></div>
       <div class="quick-actions">
         <button class="btn sm" id="btn-sync" title="Sync Webshare APIs">↻ Sync</button>
         <button class="btn sm" id="btn-verify" title="Verify Proxy IP & Latency">✓ Verify</button>
         <button class="btn sm" id="btn-speed" title="Run 250KB Download Speed Test">⚡ Speed</button>
+        <button class="btn sm boost" id="btn-boost" title="Test all your USA proxies and move to the fastest one">🚀 Boost</button>
         <button class="btn sm" id="btn-switch" title="Switch Next Proxy">⇄ Next</button>
         <button class="btn sm" id="btn-hud-toggle" title="Toggle HUD">👁 HUD</button>
       </div>
@@ -80,7 +82,12 @@
         <div class="box">
           <label class="field-lbl">Paste Webshare API Key(s) — one per line (unlimited accounts)</label>
           <textarea id="api-keys-input" rows="2" placeholder="v7enzzo10uwsgnrfobk4zmmms8osp6vp4ptsom8u&#10;another_api_key_here"></textarea>
+          <div id="autosave-status" class="hint">🔒 Auto-save ON: a pasted key is saved instantly and kept for next time.</div>
           <button class="btn primary full" id="btn-add-apis">+ Add & Sync API Keys</button>
+          <div class="quick-actions" style="margin-top:6px;">
+            <button class="btn sm" id="btn-copy-keys" title="Copy all saved keys to the clipboard">📋 Copy keys</button>
+            <button class="btn sm" id="btn-export-keys" title="Download all saved keys as a text file">⬇ Save keys file</button>
+          </div>
         </div>
 
         <div id="accounts-list" class="stack"></div>
@@ -107,6 +114,13 @@
           <div class="row-between">
             <label class="field-lbl">Auto-switch Threshold (%)</label>
             <input type="number" id="inp-threshold" min="50" max="100" value="98" class="num-input" />
+          </div>
+          <div class="row-between">
+            <label class="field-lbl">🚀 Boost Speed looks in</label>
+            <select id="sel-boost-scope">
+              <option value="country">Whole selected country (USA)</option>
+              <option value="city">Only my current city</option>
+            </select>
           </div>
           <label class="check-row">
             <input type="checkbox" id="chk-startup-gate" />
@@ -156,7 +170,11 @@
             <span class="badge" id="current-version">v1.0.0</span>
           </div>
           <input type="text" id="inp-github-repo" placeholder="owner/repo (e.g. ravibadra9/badra-proxy-manager)" />
-          <button class="btn primary full" id="btn-check-ota">Check GitHub Release Now</button>
+          <label class="check-row">
+            <input type="checkbox" id="chk-auto-update" />
+            <span>Install new versions automatically (after the one-time folder permission)</span>
+          </label>
+          <button class="btn primary full" id="btn-check-ota">Check & Update Now</button>
           <button class="btn full" id="btn-open-updater" style="display:none;">Update Now (one click)</button>
           <div id="ota-status-box" class="hint"></div>
         </div>

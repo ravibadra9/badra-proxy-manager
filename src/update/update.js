@@ -98,7 +98,34 @@ async function getWritableFolder({ forcePick = false } = {}) {
     setStatus("Select the extension folder (one-time)…");
     handle = await pickFolder();
   }
+  // Remember that folder access works, so later updates can run hands-free.
+  chrome.storage.local.set({ updaterReady: true });
   return handle;
+}
+
+function describeError(err) {
+  const name = err?.name && err.name !== "Error" ? `${err.name}: ` : "";
+  const msg = err?.message || String(err);
+  if (err?.name === "SecurityError" || /system files|not allowed/i.test(msg)) {
+    return `${name}${msg} — Chrome blocks Desktop, Documents and Downloads themselves. Move the extension into its own sub-folder (for example Documents\\badra-proxy-manager), load that folder in chrome://extensions, then try again.`;
+  }
+  return `${name}${msg}`;
+}
+
+// If one-click install is impossible, still give the user the quickest manual path.
+function showManualFallback() {
+  if (!ota?.downloadUrl) return;
+  $("hint").hidden = false;
+  $("hint").innerHTML = "";
+  const a = document.createElement("a");
+  a.href = ota.downloadUrl;
+  a.textContent = `Download v${ota.latestVersion} ZIP`;
+  a.style.color = "#4ade80";
+  $("hint").append(
+    "Manual fallback: ",
+    a,
+    " → extract it over your extension folder → click the ⟳ reload button on chrome://extensions. Your keys are kept."
+  );
 }
 
 // ---------- Install flow ----------
@@ -131,7 +158,8 @@ async function install(handle) {
     setTimeout(() => chrome.runtime.reload(), 900);
   } catch (err) {
     busy = false;
-    setStatus(err?.message || String(err), "err");
+    setStatus(describeError(err), "err");
+    showManualFallback();
     $("btn-install").hidden = false;
     $("btn-install").textContent = "Try again";
     $("btn-folder").hidden = false;
@@ -144,9 +172,10 @@ async function onInstallClick({ forcePick = false } = {}) {
     await install(handle);
   } catch (err) {
     if (err?.name === "AbortError") {
-      setStatus("Folder selection cancelled.", "err");
+      setStatus("Folder selection cancelled. Click Install again and pick the extension folder.", "err");
     } else {
-      setStatus(err?.message || String(err), "err");
+      setStatus(describeError(err), "err");
+      showManualFallback();
     }
     $("btn-install").hidden = false;
     $("btn-folder").hidden = false;
@@ -178,7 +207,7 @@ async function boot() {
     return;
   }
 
-  const res = await sendMsg({ type: "CHECK_OTA" });
+  const res = await sendMsg({ type: "CHECK_OTA", manual: true });
   ota = res.ota || null;
   if (!ota || ota.error) {
     $("subtitle").textContent = "Could not check for updates.";
@@ -204,7 +233,13 @@ async function boot() {
   // Folder already allowed → start right away; otherwise one click is needed
   // because Chrome only shows the permission prompt after a user click.
   const handle = await loadHandle();
-  if (params.get("auto") === "1" && (await hasPermission(handle))) {
+  const permitted = await hasPermission(handle);
+  if (params.get("bg") === "1" && !permitted) {
+    // Hands-free attempt but Chrome wants a fresh click: stay out of the way.
+    window.close();
+    return;
+  }
+  if (params.get("auto") === "1" && permitted) {
     await install(handle);
   } else {
     $("btn-install").hidden = false;

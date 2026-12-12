@@ -63,12 +63,20 @@ async function fetchAllProxies(apiKey) {
 
 async function fetchProxyList(apiKey, mode) {
   const proxies = [];
-  let nextUrl = `/proxy/list/?mode=${mode}&page=1&page_size=100`;
-  let safetyCounter = 0;
+  const PAGE_SIZE = 100;
+  const first = await fetchWebshare(`/proxy/list/?mode=${mode}&page=1&page_size=${PAGE_SIZE}`, apiKey);
+  const pages = [first];
+  if (first.next && Number(first.count) > PAGE_SIZE) {
+    // Fetch the remaining pages in parallel instead of one after another.
+    const totalPages = Math.min(10, Math.ceil(Number(first.count) / PAGE_SIZE));
+    const rest = [];
+    for (let page = 2; page <= totalPages; page += 1) {
+      rest.push(fetchWebshare(`/proxy/list/?mode=${mode}&page=${page}&page_size=${PAGE_SIZE}`, apiKey));
+    }
+    pages.push(...(await Promise.all(rest)));
+  }
 
-  while (nextUrl && safetyCounter < 10) {
-    safetyCounter += 1;
-    const data = await fetchWebshare(nextUrl, apiKey);
+  for (const data of pages) {
     const items = Array.isArray(data.results) ? data.results : [];
     for (const item of items) {
       const host = item.proxy_address || (mode === "backbone" ? "p.webshare.io" : "");
@@ -85,7 +93,6 @@ async function fetchProxyList(apiKey, mode) {
         isManual: false
       });
     }
-    nextUrl = data.next || null;
   }
 
   return proxies;
@@ -94,7 +101,15 @@ async function fetchProxyList(apiKey, mode) {
 /**
  * Sync subscription, plan limit, bandwidth usage, and direct proxy list for one account.
  */
-export async function syncWebshareAccount(account) {
+const FULL_SYNC_EVERY_MS = 30 * 60 * 1000;
+
+/**
+ * @param {object} account
+ * @param {{light?: boolean}} opts light = only refresh bandwidth/status (2 parallel
+ *   API calls). The proxy list and plan limit are re-downloaded at most every 30
+ *   minutes, on a plan change, or on a full sync (adding a key / pressing Sync).
+ */
+export async function syncWebshareAccount(account, { light = false } = {}) {
   const apiKey = String(account.apiKey || "").trim();
   if (!apiKey) {
     return {
@@ -106,19 +121,49 @@ export async function syncWebshareAccount(account) {
   }
 
   try {
-    const subscription = await fetchWebshare("/subscription/", apiKey);
-    const planId = subscription.plan;
+    const now = Date.now();
+    let subscription;
+    let plan;
+    let stats;
+    let proxies;
+    let fullSync = true;
 
-    const [plan, stats, proxies] = await Promise.all([
-      planId
-        ? fetchWebshare(`/subscription/plan/${planId}/`, apiKey)
-        : fetchWebshare("/subscription/plan/", apiKey),
-      fetchWebshare(
-        planId ? `/stats/aggregate/?plan_id=${planId}` : "/stats/aggregate/",
-        apiKey
-      ),
-      fetchAllProxies(apiKey)
-    ]);
+    const canLight =
+      light &&
+      account.planId &&
+      Array.isArray(account.proxies) &&
+      account.proxies.length > 0 &&
+      now - (Number(account.lastFullSyncAt) || 0) < FULL_SYNC_EVERY_MS;
+
+    if (canLight) {
+      const [sub, st] = await Promise.all([
+        fetchWebshare("/subscription/", apiKey),
+        fetchWebshare(`/stats/aggregate/?plan_id=${account.planId}`, apiKey)
+      ]);
+      if (sub.plan === account.planId) {
+        subscription = sub;
+        stats = st;
+        plan = {
+          bandwidth_limit: (Number(account.bandwidthLimitBytes) || 0) / BYTES_PER_GB,
+          proxy_type: account.proxyType
+        };
+        proxies = account.proxies;
+        fullSync = false;
+      }
+    }
+
+    if (fullSync) {
+      subscription = await fetchWebshare("/subscription/", apiKey);
+      const pid = subscription.plan;
+      [plan, stats, proxies] = await Promise.all([
+        pid
+          ? fetchWebshare(`/subscription/plan/${pid}/`, apiKey)
+          : fetchWebshare("/subscription/plan/", apiKey),
+        fetchWebshare(pid ? `/stats/aggregate/?plan_id=${pid}` : "/stats/aggregate/", apiKey),
+        fetchAllProxies(apiKey)
+      ]);
+    }
+    const planId = subscription.plan;
 
     const bandwidthLimitGb = Number(plan.bandwidth_limit) || 0;
     const bandwidthLimitBytes = bandwidthLimitGb * BYTES_PER_GB;
@@ -156,7 +201,9 @@ export async function syncWebshareAccount(account) {
       requestsTotal: Number(stats.requests_total) || 0,
       proxies,
       lastError: null,
-      lastSyncAt: Date.now()
+      syncing: false,
+      lastSyncAt: now,
+      lastFullSyncAt: fullSync ? now : account.lastFullSyncAt
     };
   } catch (err) {
     // Temporary API problem (timeout, 429, 5xx, offline) on an account that already

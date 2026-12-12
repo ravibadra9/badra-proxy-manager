@@ -6,8 +6,10 @@ import {
   buildProxyKey,
   computeSummary,
   getState,
+  mergeSyncedAccounts,
   queueWrite,
   saveAccounts,
+  updateAccounts,
   saveManualProxies,
   saveRuntimeState,
   saveSettings
@@ -20,7 +22,15 @@ import {
   selectBestProxy
 } from "./shared/proxySelector.js";
 import { checkGithubOtaRelease } from "./shared/ota.js";
-import { backupToSync, restoreFromSyncIfEmpty } from "./shared/backup.js";
+import { backupNow, restoreBackupIfEmpty } from "./shared/backup.js";
+import {
+  PROBE_PARAM,
+  SAMPLES_PER_PROXY,
+  chooseBoostTarget,
+  listProbeCandidates,
+  median,
+  rankProbeResults
+} from "./shared/boost.js";
 
 const ALARM_POLL = "badra-poll-webshare";
 const ALARM_OTA = "badra-check-ota";
@@ -67,15 +77,29 @@ function clearFailedProxies() {
 async function applyPacConfig(
   proxy,
   settings,
-  { includeVerificationHosts = false, allowTargetTraffic = false } = {}
+  { includeVerificationHosts = false, allowTargetTraffic = false, probes = null } = {}
 ) {
   const blocked = Boolean(settings.enabled && !(allowTargetTraffic && proxy));
   isFailClosedActive = blocked;
+  let probeProxies = [];
+  if (allowTargetTraffic && proxy && settings.enabled) {
+    if (probes) {
+      probeProxies = probes;
+    } else {
+      const st = await getState();
+      probeProxies = listProbeCandidates({
+        accounts: st.accounts,
+        manualProxies: st.manualProxies,
+        settings
+      });
+    }
+  }
   const pacScript = buildPacScript({
     proxy,
     settings,
     includeVerificationHosts,
-    allowTargetTraffic
+    allowTargetTraffic,
+    probeProxies
   });
 
   // Re-applying the same proxy config makes Chrome drop every open connection
@@ -144,7 +168,7 @@ async function markAccountExhaustedInStorage(accountId, reasonText) {
 
 async function fetchIpWithTimeout(url, parser) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 8000);
+  const timer = setTimeout(() => controller.abort(), 6000);
   const startedAt = performance.now();
   try {
     const res = await fetch(url, {
@@ -201,28 +225,33 @@ async function testProxyTunnel(proxy, settings) {
 }
 
 async function probeProxyOnce() {
-  try {
-    return await fetchIpWithTimeout(
+  // HTTPS and plain-HTTP probes run side by side and the first success wins,
+  // instead of waiting for the HTTPS attempt to time out before trying HTTP.
+  // The plain-HTTP probe also exposes Webshare's 402 / X-Webshare-Reason headers
+  // that an HTTPS CONNECT tunnel hides.
+  const attempts = [
+    fetchIpWithTimeout(
       `https://api.ipify.org?format=json&t=${Date.now()}`,
       async (r) => (await r.json())?.ip
-    );
-  } catch (httpsErr) {
-    // Plain HTTP probe exposes proxy 402 / X-Webshare-Reason headers that HTTPS CONNECT hides
+    ),
+    fetchIpWithTimeout(
+      `http://api.ipify.org/?format=json&t=${Date.now()}`,
+      async (r) => (await r.json())?.ip
+    )
+  ];
+  try {
+    return await Promise.any(attempts);
+  } catch (agg) {
+    const errors = agg.errors || [];
+    const exhausted = errors.find((e) => e && e.isAccountBandwidthExhausted);
+    if (exhausted) throw exhausted;
     try {
-      return await fetchIpWithTimeout(
-        `http://api.ipify.org/?format=json&t=${Date.now()}`,
-        async (r) => (await r.json())?.ip
-      );
-    } catch (httpErr) {
-      if (httpErr.isAccountBandwidthExhausted) {
-        throw httpErr;
-      }
       return await fetchIpWithTimeout(
         `https://ipv4.icanhazip.com/?t=${Date.now()}`,
         async (r) => (await r.text()).trim()
-      ).catch(() => {
-        throw httpsErr;
-      });
+      );
+    } catch {
+      throw errors[0] || agg;
     }
   }
 }
@@ -425,7 +454,7 @@ async function ensureBestProxyAndVerify({
   }
 }
 
-async function syncAllAccounts({ verifyAfter = false, clearFailed = false } = {}) {
+async function syncAllAccounts({ verifyAfter = false, clearFailed = false, light = false } = {}) {
   if (syncInFlight) return syncInFlight;
 
   syncInFlight = (async () => {
@@ -434,11 +463,11 @@ async function syncAllAccounts({ verifyAfter = false, clearFailed = false } = {}
       return ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed });
     }
 
-    const updated = [];
-    for (const acc of accounts) {
-      updated.push(await syncWebshareAccount(acc));
-    }
-    await saveAccounts(updated);
+    // All accounts are refreshed in parallel (it used to be one after another),
+    // and results are merged by id so keys added meanwhile are never lost.
+    const results = await Promise.all(accounts.map((acc) => syncWebshareAccount(acc, { light })));
+    await mergeSyncedAccounts(results);
+    const updated = (await getState()).accounts;
 
     const activeAcc = updated.find((a) => a.id === runtimeState.activeAccountId);
     const needSwitch =
@@ -505,18 +534,177 @@ async function runDownloadSpeedTest() {
   }
 }
 
-async function runOtaCheck() {
+// --- Boost Speed: time every candidate proxy, move to the fastest ---
+let boostInFlight = null;
+const BOOST_CONCURRENCY = 8;
+const BOOST_TIMEOUT_MS = 5000;
+
+async function timeProbe(index) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), BOOST_TIMEOUT_MS);
+  const startedAt = performance.now();
+  try {
+    const res = await fetch(
+      `http://api.ipify.org/?format=json&${PROBE_PARAM}=${index}&t=${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      { signal: controller.signal, cache: "no-store" }
+    );
+    if (!res.ok) return null;
+    await res.text();
+    return Math.round(performance.now() - startedAt);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function runBoostSpeed() {
+  if (boostInFlight) return boostInFlight;
+  boostInFlight = (async () => {
+    let state = await getState();
+    if (!state.settings.enabled) throw new Error("Turn the extension ON first");
+    if (state.runtimeState.signal !== "green" || !state.runtimeState.activeProxy) {
+      state = await ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed: true });
+    }
+    const active = state.runtimeState.activeProxy;
+    if (state.runtimeState.signal !== "green" || !active) {
+      throw new Error("Proxy is not connected");
+    }
+
+    const candidates = listProbeCandidates({
+      accounts: state.accounts,
+      manualProxies: state.manualProxies,
+      settings: state.settings
+    });
+    if (candidates.length < 2) {
+      await saveRuntimeState({
+        boost: {
+          running: false,
+          at: Date.now(),
+          tested: candidates.length,
+          switched: false,
+          note: "Only one proxy is available in this location, so there is nothing faster to switch to."
+        }
+      });
+      return getState();
+    }
+
+    // The PAC already carries this exact table in normal use, so this does not
+    // restart connections; it only matters right after the proxy list changed.
+    const changed = await applyPacConfig(active, state.settings, {
+      allowTargetTraffic: true,
+      probes: candidates
+    });
+    if (changed) await delay(PAC_SETTLE_MS);
+
+    await saveRuntimeState({ boost: { running: true, done: 0, total: candidates.length } });
+    const results = candidates.map((c) => ({ key: c.key, samples: [] }));
+    let next = 0;
+    let done = 0;
+    const worker = async () => {
+      for (;;) {
+        const i = next;
+        next += 1;
+        if (i >= candidates.length) return;
+        for (let n = 0; n < SAMPLES_PER_PROXY; n += 1) {
+          const ms = await timeProbe(i);
+          results[i].samples.push(ms);
+          if (ms === null && n === 0) break; // dead proxy: skip the other samples
+        }
+        done += 1;
+        if (done % 4 === 0) {
+          await saveRuntimeState({ boost: { running: true, done, total: candidates.length } });
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(BOOST_CONCURRENCY, candidates.length) }, worker));
+
+    const ranked = rankProbeResults(results);
+    const byKey = new Map(candidates.map((c) => [c.key, c]));
+    const decision = chooseBoostTarget({
+      ranked,
+      candidates,
+      currentKey: active.key,
+      scope: state.settings.boostScope,
+      currentCity: active.cityName
+    });
+
+    const top = ranked.slice(0, 5).map((r) => {
+      const c = byKey.get(r.key);
+      return { host: c.host, port: c.port, city: c.cityName, ms: r.ms, active: r.key === active.key };
+    });
+    const boost = {
+      running: false,
+      at: Date.now(),
+      tested: candidates.length,
+      answered: ranked.length,
+      bestMs: decision.best ? decision.best.ms : null,
+      currentMs: decision.current ? decision.current.ms : null,
+      switched: Boolean(decision.switchTo),
+      note: decision.note,
+      top
+    };
+
+    if (decision.switchTo) {
+      await saveSettings({
+        pinnedProxyKey: decision.switchTo.key,
+        preferredCity: decision.switchTo.cityName
+      });
+      await saveRuntimeState({ boost });
+      return ensureBestProxyAndVerify({ verifyTunnel: true, reasonHint: "boost-speed" });
+    }
+    await saveRuntimeState({ boost });
+    return getState();
+  })();
+
+  try {
+    return await boostInFlight;
+  } catch (err) {
+    await saveRuntimeState({ boost: { running: false, at: Date.now(), error: err.message } });
+    throw err;
+  } finally {
+    boostInFlight = null;
+  }
+}
+
+async function runOtaCheck({ auto = true } = {}) {
   const { settings } = await getState();
   const currentVersion = chrome.runtime.getManifest().version;
   const ota = await checkGithubOtaRelease(settings.githubRepo, currentVersion);
   await saveRuntimeState({ ota });
+  if (auto) await maybeAutoInstallUpdate(ota, settings).catch(() => {});
   return ota;
+}
+
+/**
+ * Hands-free update: when a newer release exists and the user already allowed
+ * access to the extension folder once, open the updater in a background tab.
+ * It installs and restarts the extension by itself (no click). If Chrome has
+ * since dropped the folder permission, that tab closes quietly and the
+ * "Update Now" banner stays. Tried once per version.
+ */
+async function maybeAutoInstallUpdate(ota, settings) {
+  if (!ota || !ota.updateAvailable || !ota.latestVersion) return;
+  if (settings.autoInstallUpdates === false) return;
+  const { updaterReady, autoUpdateTried } = await chrome.storage.local.get([
+    "updaterReady",
+    "autoUpdateTried"
+  ]);
+  if (!updaterReady || autoUpdateTried === ota.latestVersion) return;
+
+  const base = chrome.runtime.getURL("src/update/update.html");
+  const open = await chrome.tabs.query({ url: `${base}*` });
+  if (open.length > 0) return;
+  await chrome.storage.local.set({ autoUpdateTried: ota.latestVersion });
+  await chrome.tabs.create({ url: `${base}?auto=1&bg=1`, active: false });
 }
 
 async function ensureAlarms() {
   const { settings } = await getState();
   await chrome.alarms.create(ALARM_POLL, {
-    periodInMinutes: Math.max(1, Number(settings.pollIntervalMinutes) || 1)
+    // Bandwidth changes slowly and a 402 from the proxy is caught instantly, so
+    // polling every minute only wasted API calls (and risked Webshare rate limits).
+    periodInMinutes: Math.max(5, Number(settings.pollIntervalMinutes) || 5)
   });
   await chrome.alarms.create(ALARM_OTA, {
     periodInMinutes: 360
@@ -533,6 +721,63 @@ async function openStartupGateIfEnabled() {
 }
 
 // --- Top-level Chrome MV3 Event Listeners ---
+
+// --- API keys: instant save, background sync ---
+const API_KEY_RE = /\b[A-Za-z0-9]{32,64}\b/g;
+
+/** Pull API-key-looking tokens out of pasted text (one per line, JSON, or mixed). */
+function extractApiKeys(text) {
+  const raw = String(text || "");
+  const tokens = raw.match(API_KEY_RE) || [];
+  if (tokens.length > 0) return [...new Set(tokens)];
+  // Fallback for unusual key formats: split on whitespace/commas.
+  return [
+    ...new Set(
+      raw
+        .split(/[\r\n,;\s"']+/)
+        .map((t) => t.trim())
+        .filter((t) => t.length >= 16)
+    )
+  ];
+}
+
+async function addApiKeys(tokens) {
+  const newIds = [];
+  let duplicates = 0;
+  await updateAccounts((accounts) => {
+    const have = new Set(accounts.map((a) => a.apiKey));
+    const next = [...accounts];
+    for (const key of tokens) {
+      if (have.has(key)) {
+        duplicates += 1;
+        continue;
+      }
+      have.add(key);
+      const id = `acc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+      newIds.push(id);
+      next.push({
+        id,
+        label: `Account ${next.length + 1}`,
+        apiKey: key,
+        status: "active",
+        syncing: true,
+        bandwidthLimitBytes: 0,
+        bandwidthUsedBytes: 0,
+        proxies: []
+      });
+    }
+    return next;
+  });
+  return { added: newIds.length, duplicates, newIds };
+}
+
+async function syncNewAccountsInBackground(ids) {
+  const { accounts } = await getState();
+  const fresh = accounts.filter((a) => ids.includes(a.id));
+  const results = await Promise.all(fresh.map((acc) => syncWebshareAccount(acc)));
+  await mergeSyncedAccounts(results);
+  await ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed: true });
+}
 
 // --- One-click OTA: finish an update after chrome.runtime.reload() ---
 async function finishPendingUpdate() {
@@ -582,16 +827,34 @@ finishPendingUpdate().catch(() => {});
 
 // Keep an off-device backup of API keys / manual proxies / settings so they come
 // back automatically even if the extension is removed and loaded again.
+let backupTimer = null;
 chrome.storage.onChanged.addListener((changes, area) => {
   if (area !== "local") return;
   if (changes.accounts || changes.manualProxies || changes.settings) {
-    backupToSync().catch(() => {});
+    // Small delay so a burst of saves becomes one backup write.
+    clearTimeout(backupTimer);
+    backupTimer = setTimeout(() => backupNow().catch(() => {}), 1500);
   }
 });
 
+// On every worker start: make sure the HUD summary exists, and if this profile
+// has no keys at all but a backup exists (sync storage or cookie), bring them back.
+async function initVault() {
+  const state = await getState();
+  const { accountBrief } = await chrome.storage.local.get("accountBrief");
+  if (!accountBrief && state.accounts.length > 0) {
+    await saveAccounts(state.accounts);
+  }
+  const restored = await restoreBackupIfEmpty().catch(() => false);
+  if (restored) {
+    await syncAllAccounts({ verifyAfter: true, clearFailed: true });
+  }
+}
+initVault().catch(() => {});
+
 chrome.runtime.onInstalled.addListener(async (details) => {
   if (details?.reason === "install") {
-    await restoreFromSyncIfEmpty().catch(() => false);
+    await restoreBackupIfEmpty().catch(() => false);
   }
   await ensureAlarms();
   await syncAllAccounts({ verifyAfter: true, clearFailed: true });
@@ -611,13 +874,17 @@ chrome.runtime.onStartup.addListener(async () => {
     isVerifying: settings.enabled
   });
   await openStartupGateIfEnabled();
-  await syncAllAccounts({ verifyAfter: true, clearFailed: true });
+  // Fast path: check the proxy we already know BEFORE talking to the Webshare
+  // API, so the Green Signal comes in about a second instead of after every
+  // account has been re-downloaded. Accounts are refreshed right afterwards.
+  await ensureBestProxyAndVerify({ verifyTunnel: true, clearFailed: true, reasonHint: "startup" });
+  await syncAllAccounts({ verifyAfter: false, clearFailed: false, light: true });
   await runOtaCheck();
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name === ALARM_POLL) {
-    await syncAllAccounts({ verifyAfter: false });
+    await syncAllAccounts({ verifyAfter: false, light: true });
   } else if (alarm.name === ALARM_OTA) {
     await runOtaCheck();
   }
@@ -649,17 +916,18 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
   }
 });
 
+// These listeners only look at page navigations (main_frame). Listening to every
+// image/script/XHR on every site woke the service worker for each request and
+// made browsing noticeably slower.
 chrome.webRequest.onBeforeRequest.addListener(
   (details) => {
-    if (details.type === "main_frame" || details.type === "xmlhttprequest") {
-      passiveTimingStarts.set(details.requestId, details.timeStamp || Date.now());
-      if (passiveTimingStarts.size > 200) {
-        const firstKey = passiveTimingStarts.keys().next().value;
-        passiveTimingStarts.delete(firstKey);
-      }
+    passiveTimingStarts.set(details.requestId, details.timeStamp || Date.now());
+    if (passiveTimingStarts.size > 50) {
+      const firstKey = passiveTimingStarts.keys().next().value;
+      passiveTimingStarts.delete(firstKey);
     }
   },
-  { urls: ["<all_urls>"] }
+  { urls: ["<all_urls>"], types: ["main_frame"] }
 );
 
 chrome.webRequest.onResponseStarted.addListener(
@@ -670,14 +938,14 @@ chrome.webRequest.onResponseStarted.addListener(
 
     if (isFailClosedActive || verifyInFlight || !cachedActiveProxy) return;
     const now = Date.now();
-    if (now - lastPassiveLatencySaveAt < 5000) return;
+    if (now - lastPassiveLatencySaveAt < 30000) return;
     const elapsed = Math.round((details.timeStamp || now) - startTs);
     if (elapsed > 10 && elapsed < 15000) {
       lastPassiveLatencySaveAt = now;
       saveRuntimeState({ latencyMs: elapsed });
     }
   },
-  { urls: ["<all_urls>"] }
+  { urls: ["<all_urls>"], types: ["main_frame"] }
 );
 
 // --- First-attempt failures: retry the page once through the same proxy ---
@@ -760,7 +1028,7 @@ chrome.webRequest.onErrorOccurred.addListener(
       handleMainFrameError(details).catch(() => {});
     }
   },
-  { urls: ["<all_urls>"] }
+  { urls: ["<all_urls>"], types: ["main_frame"] }
 );
 
 chrome.webRequest.onAuthRequired.addListener(
@@ -780,7 +1048,14 @@ chrome.webRequest.onAuthRequired.addListener(
       return;
     }
 
-    if (cachedActiveProxy && cachedActiveProxy.username) {
+    // Use the login of the proxy that is actually asking (details.challenger):
+    // during Boost Speed several proxies are timed at once, and they do not
+    // always share one username/password.
+    const asking = details.challenger || null;
+    const sameProxy = (p) =>
+      p && (!asking || (p.host === asking.host && Number(p.port) === Number(asking.port)));
+
+    if (cachedActiveProxy && cachedActiveProxy.username && sameProxy(cachedActiveProxy)) {
       callback({
         authCredentials: {
           username: cachedActiveProxy.username,
@@ -790,10 +1065,15 @@ chrome.webRequest.onAuthRequired.addListener(
       return;
     }
 
-    getState().then(({ runtimeState }) => {
-      const p = runtimeState.activeProxy;
+    getState().then(({ accounts, manualProxies, runtimeState }) => {
+      let match = null;
+      if (asking) {
+        const pools = [...accounts.flatMap((a) => a.proxies || []), ...manualProxies];
+        match = pools.find((p) => sameProxy(p) && p.username) || null;
+      }
+      const p = match || runtimeState.activeProxy;
       if (p && p.username) {
-        cachedActiveProxy = p;
+        if (!match) cachedActiveProxy = p;
         callback({
           authCredentials: {
             username: p.username,
@@ -839,7 +1119,7 @@ chrome.webRequest.onHeadersReceived.addListener(
       }
     }
   },
-  { urls: ["<all_urls>"] },
+  { urls: ["<all_urls>"], types: ["main_frame", "sub_frame"] },
   ["responseHeaders"]
 );
 
@@ -850,7 +1130,7 @@ chrome.proxy.settings.onChange.addListener((details) => {
 
 chrome.proxy.onProxyError.addListener(async (details) => {
   // Ignore expected errors caused by fail-closed 127.0.0.1:1 or while verification is already running
-  if (!details || !details.fatal || isFailClosedActive || verifyInFlight) return;
+  if (!details || !details.fatal || isFailClosedActive || verifyInFlight || boostInFlight) return;
   const now = Date.now();
   if (now - lastProxyErrorCheckAt < 15000) return;
   lastProxyErrorCheckAt = now;
@@ -882,47 +1162,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
 
       case "ADD_API_KEYS": {
-        const rawLines = String(message.text || "")
-          .split(/[\r\n,;\s]+/)
-          .map((s) => s.trim())
-          .filter(Boolean);
+        // 1) Save the keys immediately, 2) answer the popup right away,
+        // 3) sync and verify in the background (in parallel).
+        const tokens = extractApiKeys(message.text);
+        const result = await addApiKeys(tokens);
         const state = await getState();
-        const existingKeys = new Set(state.accounts.map((a) => a.apiKey));
-        const nextAccounts = [...state.accounts];
-        let added = 0;
-
-        for (const key of rawLines) {
-          if (existingKeys.has(key)) continue;
-          existingKeys.add(key);
-          const idx = nextAccounts.length + 1;
-          const draft = {
-            id: `acc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
-            label: `Account ${idx}`,
-            apiKey: key,
-            status: "active",
-            bandwidthLimitBytes: 0,
-            bandwidthUsedBytes: 0,
-            proxies: []
-          };
-          const synced = await syncWebshareAccount(draft);
-          nextAccounts.push(synced);
-          added += 1;
-        }
-
-        await saveAccounts(nextAccounts);
-        const updatedState = await ensureBestProxyAndVerify({
-          verifyTunnel: true,
-          clearFailed: true
+        sendResponse({
+          ok: true,
+          added: result.added,
+          duplicates: result.duplicates,
+          state,
+          summary: computeSummary(state.accounts, state.settings.switchThresholdPct)
         });
-        const summary = computeSummary(updatedState.accounts, updatedState.settings.switchThresholdPct);
-        sendResponse({ ok: true, added, state: updatedState, summary });
-        break;
+        if (result.newIds.length > 0) {
+          syncNewAccountsInBackground(result.newIds).catch(() => {});
+        }
+        return;
       }
 
       case "REMOVE_ACCOUNT": {
-        const state = await getState();
-        const nextAccounts = state.accounts.filter((a) => a.id !== message.accountId);
-        await saveAccounts(nextAccounts);
+        await updateAccounts((accs) => accs.filter((a) => a.id !== message.accountId));
         const updatedState = await ensureBestProxyAndVerify({
           verifyTunnel: true,
           clearFailed: true
@@ -1046,8 +1305,16 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       }
 
       case "CHECK_OTA": {
-        const ota = await runOtaCheck();
+        // The popup / updater page that asks is already handling the update,
+        // so skip the hands-free background install for these manual checks.
+        const ota = await runOtaCheck({ auto: !message.manual });
         sendResponse({ ok: true, ota });
+        break;
+      }
+
+      case "BOOST_SPEED": {
+        const updatedState = await runBoostSpeed();
+        sendResponse({ ok: true, state: updatedState });
         break;
       }
 
