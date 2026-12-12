@@ -44,21 +44,52 @@ export function toSelectedProxy(account, proxy) {
   };
 }
 
-function findProxyInAccount(account, preferredCountry, preferredCity, failedProxyKeys) {
-  const candidates = (account.proxies || []).filter((p) => {
-    if (p.valid === false) return false;
+/**
+ * Chrome keeps the proxy login it first used for a given host:port and silently
+ * re-sends it, even after we "switch" to another Webshare account that has the
+ * very same proxy IP. So for each host:port the account whose login Chrome holds
+ * (the "binding") is the one that really pays for the traffic. This maps a
+ * (account, proxy) pair to the pair that will really be used, or null when that
+ * IP is locked to a login that cannot be used (exhausted account, or an unknown
+ * older login marked "?").
+ */
+export function resolveBinding(account, proxy, ctx) {
+  const bound = ctx.authBinding[`${proxy.host}:${proxy.port}`];
+  if (!bound || bound === account.id) return { account, proxy };
+  if (bound === "?") return null;
+  const boundAcc = ctx.accountsById.get(bound);
+  if (!boundAcc || boundAcc.status === "error" || isAccountExhausted(boundAcc, ctx.threshold)) {
+    return null;
+  }
+  const boundProxy = (boundAcc.proxies || []).find(
+    (x) => x.host === proxy.host && Number(x.port) === Number(proxy.port) && x.valid !== false
+  );
+  return boundProxy ? { account: boundAcc, proxy: boundProxy } : null;
+}
+
+function findProxyInAccount(account, preferredCountry, preferredCity, failedProxyKeys, ctx) {
+  const candidates = [];
+  for (const p of account.proxies || []) {
+    if (p.valid === false) continue;
+    if (!isCountryMatch(p.countryCode, preferredCountry)) continue;
     const key = buildProxyKey(account.id, p.host, p.port);
-    if (failedProxyKeys.has(key)) return false;
-    return isCountryMatch(p.countryCode, preferredCountry);
-  });
+    if (failedProxyKeys.has(key)) continue;
+    const resolved = resolveBinding(account, p, ctx);
+    if (!resolved) {
+      ctx.locked += 1;
+      continue;
+    }
+    if (failedProxyKeys.has(buildProxyKey(resolved.account.id, p.host, p.port))) continue;
+    candidates.push(resolved);
+  }
 
   if (candidates.length === 0) return null;
 
   if (preferredCity) {
-    const cityHit = candidates.find((p) => isCityMatch(p.cityName, preferredCity));
-    if (cityHit) return toSelectedProxy(account, cityHit);
+    const cityHit = candidates.find((c) => isCityMatch(c.proxy.cityName, preferredCity));
+    if (cityHit) return toSelectedProxy(cityHit.account, cityHit.proxy);
   }
-  return toSelectedProxy(account, candidates[0]);
+  return toSelectedProxy(candidates[0].account, candidates[0].proxy);
 }
 
 /**
@@ -69,9 +100,16 @@ export function selectBestProxy({
   manualProxies = [],
   settings,
   activeAccountId = null,
-  failedProxyKeys = new Set()
+  failedProxyKeys = new Set(),
+  authBinding = {}
 }) {
   const threshold = Number(settings.switchThresholdPct) || 98;
+  const ctx = {
+    authBinding: authBinding || {},
+    accountsById: new Map(accounts.map((a) => [a.id, a])),
+    threshold,
+    locked: 0
+  };
   const country = settings.preferredCountry || "US";
   const city = settings.preferredCity || "";
   const pinnedKey = settings.pinnedProxyKey || "";
@@ -92,7 +130,15 @@ export function selectBestProxy({
           isCountryMatch(p.countryCode, country) &&
           isCityMatch(p.cityName, city)
         ) {
-          return { proxy: toSelectedProxy(acc, p), reason: "sticky-pinned" };
+          const resolved = resolveBinding(acc, p, ctx);
+          if (!resolved) {
+            ctx.locked += 1;
+            continue;
+          }
+          return {
+            proxy: toSelectedProxy(resolved.account, resolved.proxy),
+            reason: "sticky-pinned"
+          };
         }
       }
     }
@@ -115,7 +161,7 @@ export function selectBestProxy({
   if (activeAccountId) {
     const currentAcc = eligibleAccounts.find((a) => a.id === activeAccountId);
     if (currentAcc) {
-      const hit = findProxyInAccount(currentAcc, country, city, failedProxyKeys);
+      const hit = findProxyInAccount(currentAcc, country, city, failedProxyKeys, ctx);
       if (hit) {
         return { proxy: hit, reason: "same-account-fallback" };
       }
@@ -124,7 +170,7 @@ export function selectBestProxy({
 
   // 3. Switch to the next eligible account (preferring same city first, then country).
   for (const acc of eligibleAccounts) {
-    const hit = findProxyInAccount(acc, country, city, failedProxyKeys);
+    const hit = findProxyInAccount(acc, country, city, failedProxyKeys, ctx);
     if (hit) {
       return { proxy: hit, reason: "account-switch" };
     }
@@ -141,7 +187,7 @@ export function selectBestProxy({
     }
   }
 
-  return { proxy: null, reason: "none-available" };
+  return { proxy: null, reason: "none-available", lockedByLogin: ctx.locked };
 }
 
 /**

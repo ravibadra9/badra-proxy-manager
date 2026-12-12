@@ -104,6 +104,7 @@ function renderAccounts(state) {
         </div>
         <div style="display:flex; gap:6px; align-items:center;">
           <span class="badge acc-badge"></span>
+          ${acc.status === "exhausted" ? '<button class="btn sm" data-retry-acc title="Clear the exhausted mark and test this account again">↻ Retry</button>' : ""}
           <button class="btn danger">Remove</button>
         </div>
       </div>
@@ -146,6 +147,16 @@ function renderAccounts(state) {
         if (res.state) render(res.state);
       });
       pillsWrap.appendChild(pill);
+    }
+
+    const retryBtn = card.querySelector("[data-retry-acc]");
+    if (retryBtn) {
+      retryBtn.addEventListener("click", async () => {
+        retryBtn.disabled = true;
+        retryBtn.textContent = "Testing…";
+        const res = await sendMsg({ type: "RETRY_ACCOUNT", accountId: acc.id });
+        if (res.state) render(res.state);
+      });
     }
 
     card.querySelector("[data-remove-acc]").addEventListener("click", async () => {

@@ -5,7 +5,7 @@
  */
 
 import { buildProxyKey, isAccountExhausted } from "./storage.js";
-import { toSelectedProxy } from "./proxySelector.js";
+import { resolveBinding, toSelectedProxy } from "./proxySelector.js";
 
 export const PROBE_PARAM = "__badra_probe";
 export const MAX_PROBE_CANDIDATES = 30;
@@ -22,7 +22,13 @@ function countryOk(code, preferred) {
  * qualifies). The order is stable so the PAC probe table does not change on
  * every call.
  */
-export function listProbeCandidates({ accounts, manualProxies = [], settings, limit = MAX_PROBE_CANDIDATES }) {
+export function listProbeCandidates({
+  accounts,
+  manualProxies = [],
+  settings,
+  authBinding = {},
+  limit = MAX_PROBE_CANDIDATES
+}) {
   const threshold = Number(settings.switchThresholdPct) || 98;
   // Boost only compares proxies of ONE country: the selected one (default USA).
   // With "ANY" selected it still stays on USA, never a random country.
@@ -32,12 +38,25 @@ export function listProbeCandidates({ accounts, manualProxies = [], settings, li
       : settings.preferredCountry;
   const city = (settings.preferredCity || "").toLowerCase();
 
+  // Accounts can share the very same proxy IPs. Each IP is listed once, and an
+  // IP whose browser login belongs to another account is credited to that account.
+  const ctx = {
+    authBinding: authBinding || {},
+    accountsById: new Map(accounts.map((a) => [a.id, a])),
+    threshold
+  };
+  const seen = new Set();
   const fromAccounts = [];
   for (const acc of accounts) {
     if (acc.status === "error" || isAccountExhausted(acc, threshold)) continue;
     for (const p of acc.proxies || []) {
       if (p.valid === false || !countryOk(p.countryCode, country)) continue;
-      fromAccounts.push(toSelectedProxy(acc, p));
+      const hostPort = `${p.host}:${p.port}`;
+      if (seen.has(hostPort)) continue;
+      const resolved = resolveBinding(acc, p, ctx);
+      if (!resolved) continue;
+      seen.add(hostPort);
+      fromAccounts.push(toSelectedProxy(resolved.account, resolved.proxy));
     }
   }
   let pool = fromAccounts;

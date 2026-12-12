@@ -21,7 +21,7 @@ import {
   isUrlProtectedBySettings,
   selectBestProxy
 } from "./shared/proxySelector.js";
-import { checkGithubOtaRelease } from "./shared/ota.js";
+import { checkGithubOtaRelease, isNewerVersion } from "./shared/ota.js";
 import { backupNow, restoreBackupIfEmpty } from "./shared/backup.js";
 import {
   PROBE_PARAM,
@@ -44,6 +44,48 @@ let verifyInFlight = null;
 let syncInFlight = null;
 let lastProxyErrorCheckAt = 0;
 let lastAppliedPac = null;
+
+// Which account's login Chrome is holding for each proxy host:port.
+// Chrome reuses the first login it used for a proxy IP and never asks again, so
+// when several Webshare accounts share the same IPs, switching account does not
+// change who is charged. We record who authenticated where (and clear it when the
+// browser restarts, which is when Chrome forgets). "?" = a login we did not see.
+let authBinding = {};
+let authBindingLoaded = null;
+let bindingSaveTimer = null;
+const probeAuthSeen = new Set();
+
+function loadAuthBinding() {
+  if (!authBindingLoaded) {
+    authBindingLoaded = chrome.storage.local
+      .get("authBinding")
+      .then((r) => {
+        authBinding = { ...((r && r.authBinding) || {}), ...authBinding };
+      })
+      .catch(() => {});
+  }
+  return authBindingLoaded;
+}
+
+function bindAuth(host, port, owner) {
+  const key = `${host}:${port}`;
+  if (authBinding[key] === owner) return;
+  authBinding[key] = owner;
+  clearTimeout(bindingSaveTimer);
+  bindingSaveTimer = setTimeout(() => {
+    chrome.storage.local.set({ authBinding }).catch(() => {});
+  }, 300);
+}
+
+function ownerOf(proxy) {
+  return proxy ? authBinding[`${proxy.host}:${proxy.port}`] : undefined;
+}
+
+function resetAuthBinding() {
+  authBinding = {};
+  authBindingLoaded = Promise.resolve();
+  chrome.storage.local.remove("authBinding").catch(() => {});
+}
 
 const failedProxyTimestamps = new Map();
 const authAttemptTracker = new Map();
@@ -86,11 +128,13 @@ async function applyPacConfig(
     if (probes) {
       probeProxies = probes;
     } else {
+      await loadAuthBinding();
       const st = await getState();
       probeProxies = listProbeCandidates({
         accounts: st.accounts,
         manualProxies: st.manualProxies,
-        settings
+        settings,
+        authBinding
       });
     }
   }
@@ -328,33 +372,38 @@ async function ensureBestProxyAndVerify({
     let lastErrorMessage = null;
 
     for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      await loadAuthBinding();
       const latest = await getState();
       let failedSet = getActiveFailedSet();
-      let { proxy, reason } = selectBestProxy({
+      let { proxy, reason, lockedByLogin } = selectBestProxy({
         accounts: latest.accounts,
         manualProxies: latest.manualProxies,
         settings: latest.settings,
         activeAccountId: latest.runtimeState.activeAccountId,
-        failedProxyKeys: failedSet
+        failedProxyKeys: failedSet,
+        authBinding
       });
 
       // If all proxies were previously marked failed in cooldown, reset cooldown once and retry
       if (!proxy && !triedAny && failedSet.size > 0) {
         clearFailedProxies();
         failedSet = new Set();
-        ({ proxy, reason } = selectBestProxy({
+        ({ proxy, reason, lockedByLogin } = selectBestProxy({
           accounts: latest.accounts,
           manualProxies: latest.manualProxies,
           settings: latest.settings,
           activeAccountId: latest.runtimeState.activeAccountId,
-          failedProxyKeys: failedSet
+          failedProxyKeys: failedSet,
+          authBinding
         }));
       }
 
       if (!proxy) {
         cachedActiveProxy = null;
         await applyPacConfig(null, latest.settings, { allowTargetTraffic: false });
-        const msg = lastErrorMessage || `No healthy ${latest.settings.preferredCountry || ""} proxy available or all bandwidth exhausted`;
+        const msg = lockedByLogin > 0
+          ? "These proxy IPs are still tied to an earlier account login in this browser. Close and reopen the browser once, then they work again."
+          : lastErrorMessage || `No healthy ${latest.settings.preferredCountry || ""} proxy available or all bandwidth exhausted`;
         const nextRt = await saveRuntimeState({
           signal: "red",
           signalMessage: msg,
@@ -424,7 +473,16 @@ async function ensureBestProxyAndVerify({
       } catch (err) {
         lastErrorMessage = err.message;
         if (err.isAccountBandwidthExhausted) {
-          await markAccountExhaustedInStorage(proxy.accountId, err.message);
+          // Charge the 402 to the account whose login Chrome actually used on this
+          // IP. If we never saw that login (older session), do not blame any
+          // account: just lock this IP until the browser restarts.
+          const owner = ownerOf(proxy);
+          if (owner && owner !== "?") {
+            await markAccountExhaustedInStorage(owner, err.message);
+          } else {
+            bindAuth(proxy.host, proxy.port, "?");
+          }
+          markProxyFailed(proxy.key);
           reasonHint = err.message;
         } else {
           markProxyFailed(proxy.key);
@@ -540,6 +598,7 @@ const BOOST_CONCURRENCY = 8;
 const BOOST_TIMEOUT_MS = 5000;
 
 async function timeProbe(index) {
+  probeAuthSeen.delete(index);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), BOOST_TIMEOUT_MS);
   const startedAt = performance.now();
@@ -548,11 +607,13 @@ async function timeProbe(index) {
       `http://api.ipify.org/?format=json&${PROBE_PARAM}=${index}&t=${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       { signal: controller.signal, cache: "no-store" }
     );
-    if (!res.ok) return null;
-    await res.text();
+    // Any answer from the proxy (even 402) shows how fast it responds.
+    if (res.status >= 500) return null;
     return Math.round(performance.now() - startedAt);
   } catch {
-    return null;
+    // Not logged in on purpose: the proxy's "407 login required" reply is the
+    // measurement. No reply at all (refused / timeout) means a dead proxy.
+    return probeAuthSeen.has(index) ? Math.round(performance.now() - startedAt) : null;
   } finally {
     clearTimeout(timer);
   }
@@ -571,10 +632,12 @@ async function runBoostSpeed() {
       throw new Error("Proxy is not connected");
     }
 
+    await loadAuthBinding();
     const candidates = listProbeCandidates({
       accounts: state.accounts,
       manualProxies: state.manualProxies,
-      settings: state.settings
+      settings: state.settings,
+      authBinding
     });
     if (candidates.length < 2) {
       await saveRuntimeState({
@@ -856,12 +919,27 @@ chrome.runtime.onInstalled.addListener(async (details) => {
   if (details?.reason === "install") {
     await restoreBackupIfEmpty().catch(() => false);
   }
+  if (
+    details?.reason === "update" &&
+    details.previousVersion &&
+    isNewerVersion("1.0.10", details.previousVersion)
+  ) {
+    // Older versions could wrongly mark healthy accounts "exhausted" when several
+    // accounts shared proxy IPs (Chrome kept re-sending the first account's login).
+    // Forget those marks; the sync that follows restores each account's true state
+    // from Webshare's own numbers.
+    await updateAccounts((accs) =>
+      accs.map((a) => ({ ...a, exhaustedUntil: 0, lastError: a.status === "error" ? a.lastError : null }))
+    );
+  }
   await ensureAlarms();
   await syncAllAccounts({ verifyAfter: true, clearFailed: true });
   await runOtaCheck();
 });
 
 chrome.runtime.onStartup.addListener(async () => {
+  // A browser restart makes Chrome forget proxy logins, so forget our record too.
+  resetAuthBinding();
   clearFailedProxies();
   await ensureAlarms();
   const { settings } = await getState();
@@ -1048,42 +1126,66 @@ chrome.webRequest.onAuthRequired.addListener(
       return;
     }
 
-    // Use the login of the proxy that is actually asking (details.challenger):
-    // during Boost Speed several proxies are timed at once, and they do not
-    // always share one username/password.
     const asking = details.challenger || null;
-    const sameProxy = (p) =>
-      p && (!asking || (p.host === asking.host && Number(p.port) === Number(asking.port)));
+    const url = details.url || "";
 
-    if (cachedActiveProxy && cachedActiveProxy.username && sameProxy(cachedActiveProxy)) {
-      callback({
-        authCredentials: {
-          username: cachedActiveProxy.username,
-          password: cachedActiveProxy.password || ""
-        }
-      });
+    // Boost Speed probes only measure how fast the proxy answers. They must NOT
+    // log in: a login would be remembered by Chrome for that IP and lock it to
+    // one account. The 407 answer itself is enough to time the proxy.
+    const probe = /__badra_probe=(\d+)/.exec(url);
+    if (probe) {
+      probeAuthSeen.add(Number(probe[1]));
+      callback({ cancel: true });
       return;
     }
 
-    getState().then(({ accounts, manualProxies, runtimeState }) => {
-      let match = null;
-      if (asking) {
-        const pools = [...accounts.flatMap((a) => a.proxies || []), ...manualProxies];
-        match = pools.find((p) => sameProxy(p) && p.username) || null;
-      }
-      const p = match || runtimeState.activeProxy;
-      if (p && p.username) {
-        if (!match) cachedActiveProxy = p;
-        callback({
-          authCredentials: {
-            username: p.username,
-            password: p.password || ""
+    const matches = (p) =>
+      !asking || (p && p.host === asking.host && Number(p.port) === Number(asking.port));
+    const give = (p, ownerId) => {
+      if (asking) bindAuth(asking.host, asking.port, ownerId || "?");
+      callback({
+        authCredentials: { username: p.username, password: p.password || "" }
+      });
+    };
+
+    // Fast path: the proxy we are using right now.
+    if (cachedActiveProxy && cachedActiveProxy.username && matches(cachedActiveProxy)) {
+      give(cachedActiveProxy, cachedActiveProxy.accountId);
+      return;
+    }
+
+    loadAuthBinding()
+      .then(() => getState())
+      .then(({ accounts, manualProxies, runtimeState }) => {
+        const active = runtimeState.activeProxy;
+        if (active && active.username && matches(active)) {
+          cachedActiveProxy = active;
+          give(active, active.accountId);
+          return;
+        }
+        if (asking) {
+          const owner = authBinding[`${asking.host}:${asking.port}`];
+          const byAccount = accounts.flatMap((a) =>
+            (a.proxies || []).map((p) => ({ p, accountId: a.id }))
+          );
+          const pool = [
+            ...byAccount,
+            ...manualProxies.map((p) => ({ p, accountId: "manual" }))
+          ].filter((x) => matches(x.p) && x.p.username);
+          const hit = pool.find((x) => x.accountId === owner) || pool[0];
+          if (hit) {
+            give(hit.p, hit.accountId);
+            return;
           }
-        });
-      } else {
-        callback({});
-      }
-    });
+        }
+        if (active && active.username) {
+          cachedActiveProxy = active;
+          give(active, active.accountId);
+        } else {
+          callback({});
+        }
+      })
+      .catch(() => callback({}));
   },
   { urls: ["<all_urls>"] },
   ["asyncBlocking"]
@@ -1108,10 +1210,15 @@ chrome.webRequest.onHeadersReceived.addListener(
     ) {
       if (cachedActiveProxy && !verifyInFlight) {
         if (details.statusCode === 402 || reason.includes("bandwidth")) {
-          markAccountExhaustedInStorage(
-            cachedActiveProxy.accountId,
-            "Webshare 402: Bandwidth limit reached"
-          ).then(() => ensureBestProxyAndVerify({ verifyTunnel: true }));
+          const owner = ownerOf(cachedActiveProxy);
+          let marked = Promise.resolve();
+          if (owner && owner !== "?") {
+            marked = markAccountExhaustedInStorage(owner, "Webshare 402: Bandwidth limit reached");
+          } else {
+            bindAuth(cachedActiveProxy.host, cachedActiveProxy.port, "?");
+            markProxyFailed(cachedActiveProxy.key);
+          }
+          marked.then(() => ensureBestProxyAndVerify({ verifyTunnel: true }));
         } else {
           markProxyFailed(cachedActiveProxy.key);
           syncAllAccounts({ verifyAfter: true });
@@ -1309,6 +1416,21 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         // so skip the hands-free background install for these manual checks.
         const ota = await runOtaCheck({ auto: !message.manual });
         sendResponse({ ok: true, ota });
+        break;
+      }
+
+      case "RETRY_ACCOUNT": {
+        // Clear a (possibly wrong) "exhausted" flag and try the account again.
+        await updateAccounts((accs) =>
+          accs.map((a) =>
+            a.id === message.accountId
+              ? { ...a, exhaustedUntil: 0, status: "active", throttled: false, lastError: null }
+              : a
+          )
+        );
+        clearFailedProxies();
+        const updatedState = await syncAllAccounts({ verifyAfter: true, clearFailed: true });
+        sendResponse({ ok: true, state: updatedState });
         break;
       }
 

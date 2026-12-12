@@ -16,6 +16,9 @@ Smart Chrome (Manifest V3) extension for managing multiple Webshare proxy accoun
 3. Click **Load unpacked** and select this folder
 4. Open **Badra Proxy Manager**, paste your Webshare API key(s), and click **+ Add & Sync API Keys**.
 
+## Fix in v1.0.10: one empty account no longer breaks the others
+If several Webshare accounts share the same proxy IPs, Chrome kept sending the first account's login, so every account got "402 bandwidth limit". The extension now remembers which account's login each IP uses, charges the 402 to the right account, and moves on to an IP that is free. Exhausted accounts have a **↻ Retry** button. After updating, restart the browser once so Chrome forgets the old logins.
+
 ## Speed, Auto-Save & Boost (v1.0.9)
 - **🚀 Boost Speed:** tests all your **USA** proxies side by side (3 samples each) and moves to the fastest one. It only changes IP when the gain is real (≥10% and ≥40 ms).
 - **Auto-save API keys:** paste a Webshare key and it is saved instantly (no button needed) and re-checked in the background. Keys are kept in browser storage, in Chrome sync, and in a private backup cookie, so they come back automatically after a reinstall or wipe. **📋 Copy keys** / **⬇ Save keys file** give you your own copy.

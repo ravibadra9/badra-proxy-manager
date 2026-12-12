@@ -32,7 +32,7 @@ export const DEFAULT_RUNTIME_STATE = {
   lastCheckAt: null,
   lastSwitchReason: null,
   ota: {
-    currentVersion: "1.0.9",
+    currentVersion: "1.0.10",
     latestVersion: null,
     releaseUrl: null,
     downloadUrl: null,

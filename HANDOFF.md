@@ -1,6 +1,6 @@
 # Badra Proxy Manager — Technical Handoff & Architecture Guide
 
-> **Version:** `1.0.9` (Chrome Manifest V3)  
+> **Version:** `1.0.10` (Chrome Manifest V3)  
 > **Repository:** `ravibadra9/badra-proxy-manager`  
 > **Purpose:** Multi-account Webshare proxy manager with sticky location pinning, automatic bandwidth/error failover, fail-closed global proxy guard, live latency + Mbps speed testing, translucent floating HUD, startup verification gate, and GitHub OTA release checks.
 
@@ -107,6 +107,7 @@ On HTTPS `CONNECT` tunnels, Chromium collapses `402` into `net::ERR_TUNNEL_CONNE
 2. **Do NOT remove `isFailClosedActive` guard in `onProxyError`:** Without it, intentional `PROXY 127.0.0.1:1` blocks during verification trigger `onProxyError` and blacklist healthy proxies.
 3. **`hud.js` must remain a classic non-module script** (no `import`/`export` syntax), because MV3 `content_scripts` entries do not load as ES modules by default.
 4. **Testing:** Run `node --check` on all `.js` files and test with a live Chromium instance over CDP (`--load-extension`) or `chrome://extensions` Developer Mode.
+10. **Shared proxy IPs / auth binding (v1.0.10):** Chrome caches the first proxy login per host:port and re-sends it forever (verified: `onAuthRequired` never fires again; `handlerBehaviorChanged`, cache clear and re-applying the PAC do not help). Webshare free accounts can share identical IP lists, so a 2nd account on the same IP still authenticated as the 1st and got 402. `authBinding` (host:port -> accountId, `?` = unknown login) is recorded in `onAuthRequired`, persisted in `storage.local`, cleared in `onStartup`; `selectBestProxy`/`listProbeCandidates` resolve every IP through it (`resolveBinding`); a 402 is charged to the BOUND account, and an unbound/unknown IP is locked ("?") instead of exhausting anyone. Boost probes never log in (they time the 407 reply). Never call `browsingData` `passwords`/`cookies` to "reset" auth: it deletes the user\'s saved passwords/cookies.
 7. **Boost Speed (v1.0.9):** `shared/boost.js` + `runBoostSpeed()`. The PAC carries a probe table (`?__badra_probe=N` on plain-HTTP `api.ipify.org` -> candidate N); candidates are USA-only (`ANY` still means US), stable-ordered, max 30. `onAuthRequired` picks credentials by `details.challenger`. `onProxyError` ignores errors while `boostInFlight`.
 8. **Key persistence:** `shared/backup.js` writes keys to `chrome.storage.sync` and cookies `bpm_N` on `https://badra-proxy-manager.invalid/` (needs the `cookies` permission). `vaultMarker` stops deleted keys from being restored; removing all keys clears the backups.
 9. **Performance rules:** webRequest listeners must stay filtered to `main_frame` (except `onAuthRequired`); the HUD reads `accountBrief` (no proxies/passwords); accounts are written via `updateAccounts`/`mergeSyncedAccounts` (queued, merged by id); poll alarm is >= 5 min and uses light sync.
